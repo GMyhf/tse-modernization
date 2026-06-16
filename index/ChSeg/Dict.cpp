@@ -15,7 +15,15 @@ CDict::~CDict()
 void CDict::OpenDict()
 {
     // Try UTF-8 dictionary first, then fall back to original
-    const char* files[] = { "words_utf8.dict", "words.dict", nullptr };
+    const char* files[] = {
+        "words_utf8.dict",
+        "words.dict",
+        "../index/words_utf8.dict",
+        "../index/ChSeg/words.dict",
+        "index/words_utf8.dict",
+        "index/ChSeg/words.dict",
+        nullptr
+    };
 
     for (int i = 0; files[i]; i++) {
         ifstream ifs(files[i]);

@@ -10,12 +10,22 @@ find_package(ZLIB REQUIRED)
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 
+find_package(FLEX REQUIRED)
+
 # ------------------------------------------------------------------
-# Pre-generate flex lexers (run manually before build if .l files change:
-#   flex -o tse/hlink/lex.hlink.c tse/hlink/hlink.l
-#   flex -o tse/uri/lex.uri.c tse/uri/uri.l
-# )
+# Generate flex lexers in the build tree. The generated C files are
+# intentionally not committed; CMake recreates them from the .l sources.
 # ------------------------------------------------------------------
+
+FLEX_TARGET(TseUriLexer
+    ${CMAKE_CURRENT_SOURCE_DIR}/tse/uri/uri.l
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/lex.uri.c
+)
+
+FLEX_TARGET(TseHlinkLexer
+    ${CMAKE_CURRENT_SOURCE_DIR}/tse/hlink/hlink.l
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/lex.hlink.c
+)
 
 # === C support libraries ===
 
@@ -37,7 +47,7 @@ target_include_directories(tse_misc PUBLIC
 
 # Flex-generated URI lexer (C)
 add_library(tse_uri_lex STATIC
-    tse/uri/lex.uri.c
+    ${FLEX_TseUriLexer_OUTPUTS}
 )
 target_include_directories(tse_uri_lex PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/tse/include
@@ -49,7 +59,7 @@ target_compile_options(tse_uri_lex PRIVATE -w)
 
 # Flex-generated hlink lexer (C)
 add_library(tse_hlink_lex STATIC
-    tse/hlink/lex.hlink.c
+    ${FLEX_TseHlinkLexer_OUTPUTS}
 )
 target_include_directories(tse_hlink_lex PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/tse/include

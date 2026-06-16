@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cmath>
 #include <chrono>
+#include <filesystem>
 
 namespace tse {
 
@@ -28,7 +29,9 @@ namespace tse {
 struct DocInfo {
     int doc_id;
     long offset;
+    long length;
     std::string checksum;
+    std::string raw_file;
 };
 
 // ============================================================
@@ -51,6 +54,24 @@ inline int Utf8CharLen(unsigned char byte) {
     if (byte < 0xF0) return 3;
     if (byte < 0xF8) return 4;
     return 1;
+}
+
+inline bool IsAsciiTerm(const std::string& value) {
+    for (unsigned char c : value) {
+        if (c >= 0x80) return false;
+    }
+    return true;
+}
+
+inline size_t Utf8CharCount(const std::string& value) {
+    size_t count = 0;
+    for (size_t i = 0; i < value.size();) {
+        int len = Utf8CharLen(static_cast<unsigned char>(value[i]));
+        if (len < 1 || i + static_cast<size_t>(len) > value.size()) len = 1;
+        i += static_cast<size_t>(len);
+        count++;
+    }
+    return count;
 }
 
 // ============================================================
@@ -88,74 +109,60 @@ private:
 };
 
 // ============================================================
-// Chinese word segmentation (forward maximum matching)
+// Query segmentation aligned with the fast index tokenizer.
 // ============================================================
 class Segmenter {
 public:
-    explicit Segmenter(const Dictionary& dict) : dict_(dict) {}
+    explicit Segmenter(const Dictionary&) {}
 
     std::vector<std::string> Segment(const std::string& text) {
         std::vector<std::string> result;
-        size_t pos = 0;
+        std::vector<std::string> cjk_chars;
+        std::string ascii;
 
-        while (pos < text.size()) {
-            // Skip whitespace
-            if (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n') {
-                pos++;
-                continue;
+        auto flush_ascii = [&]() {
+            if (!ascii.empty()) {
+                for (auto& ch : ascii) ch = static_cast<char>(std::tolower((unsigned char)ch));
+                result.push_back(ascii);
+                ascii.clear();
             }
+        };
 
+        auto flush_cjk = [&]() {
+            constexpr size_t max_ngram = 4;
+            for (size_t i = 0; i < cjk_chars.size(); i++) {
+                std::string term;
+                for (size_t n = 1; n <= max_ngram && i + n <= cjk_chars.size(); n++) {
+                    term += cjk_chars[i + n - 1];
+                    result.push_back(term);
+                }
+            }
+            cjk_chars.clear();
+        };
+
+        for (size_t pos = 0; pos < text.size();) {
             unsigned char c = static_cast<unsigned char>(text[pos]);
-            std::string token;
-
             if (c < 0x80) {
-                // ASCII: collect consecutive ASCII chars
-                size_t end = pos;
-                while (end < text.size() &&
-                       static_cast<unsigned char>(text[end]) < 0x80 &&
-                       text[end] != ' ' && text[end] != '\t') {
-                    end++;
-                }
-                token = text.substr(pos, end - pos);
-                pos = end;
-                // Convert to lowercase
-                for (auto& ch : token) ch = static_cast<char>(std::tolower((unsigned char)ch));
-                result.push_back(token);
-            } else {
-                // Multi-byte (CJK): try maximum matching
-                size_t max_len = std::min(size_t(24), text.size() - pos); // max 8 CJK chars (3 bytes each)
-                size_t best_len = 1;
-                std::string best_word;
-
-                // Try progressively shorter substrings
-                for (size_t len = max_len; len >= 3; len -= 3) {
-                    if (pos + len > text.size()) continue;
-                    std::string candidate = text.substr(pos, len);
-                    if (dict_.Contains(candidate)) {
-                        best_len = len;
-                        best_word = candidate;
-                        break;
-                    }
-                }
-
-                if (best_len > 1) {
-                    result.push_back(best_word);
-                    pos += best_len;
+                flush_cjk();
+                if (std::isalnum(c) || c == '_' || c == '-') {
+                    ascii += static_cast<char>(c);
                 } else {
-                    // Single character
-                    int clen = Utf8CharLen(c);
-                    if (clen < 1) clen = 1;
-                    result.push_back(text.substr(pos, clen));
-                    pos += clen;
+                    flush_ascii();
                 }
+                pos++;
+            } else {
+                flush_ascii();
+                int clen = Utf8CharLen(c);
+                if (clen < 1 || pos + static_cast<size_t>(clen) > text.size()) clen = 1;
+                cjk_chars.push_back(text.substr(pos, static_cast<size_t>(clen)));
+                pos += static_cast<size_t>(clen);
             }
         }
 
+        flush_ascii();
+        flush_cjk();
         return result;
     }
-
-private:
-    const Dictionary& dict_;
 };
 
 // ============================================================
@@ -183,10 +190,7 @@ public:
             std::cerr << "Warning: Could not load sun.iidx\n";
         }
         if (!dict_.Load(data_dir + "/words_utf8.dict")) {
-            // Try GB2312 version
-            if (!dict_.Load(data_dir + "/words.dict")) {
-                std::cerr << "Warning: Could not load dictionary\n";
-            }
+            dict_.Load(data_dir + "/words.dict");
         }
 
         segmenter_ = std::make_unique<Segmenter>(dict_);
@@ -195,8 +199,7 @@ public:
         FindRawFiles();
 
         std::cout << "Loaded " << doc_infos_.size() << " documents, "
-                  << inverted_index_.size() << " terms, "
-                  << dict_.Size() << " dictionary words\n";
+                  << inverted_index_.size() << " terms\n";
         return true;
     }
 
@@ -221,10 +224,11 @@ public:
             qr.terms.push_back(query);
         }
 
-        // Clean terms: filter out very short ones
+        // Clean terms: keep CJK single-character grams and ASCII terms.
         std::vector<std::string> clean_terms;
+        std::unordered_set<std::string> seen_terms;
         for (const auto& t : qr.terms) {
-            if (t.size() >= 2 || (t.size() == 1 && static_cast<unsigned char>(t[0]) < 0x80)) {
+            if (!t.empty() && seen_terms.insert(t).second) {
                 clean_terms.push_back(t);
             }
         }
@@ -237,49 +241,68 @@ public:
             return qr;
         }
 
-        // Get posting lists for all query terms
-        std::vector<std::vector<int>> posting_lists;
+        std::vector<std::string> required_terms;
+        for (const auto& term : qr.terms) {
+            if (!IsAsciiTerm(term) && Utf8CharCount(term) >= 2) {
+                required_terms.push_back(term);
+            }
+        }
+
+        std::set<int> candidates;
+        bool has_required = false;
+        for (const auto& term : required_terms) {
+            auto it = inverted_index_.find(term);
+            if (it == inverted_index_.end()) continue;
+
+            std::set<int> docs(it->second.begin(), it->second.end());
+            if (!has_required) {
+                candidates = std::move(docs);
+                has_required = true;
+            } else {
+                std::set<int> intersection;
+                std::set_intersection(candidates.begin(), candidates.end(),
+                                      docs.begin(), docs.end(),
+                                      std::inserter(intersection, intersection.begin()));
+                candidates = std::move(intersection);
+            }
+        }
+
+        // Score by matched grams. Multi-character CJK grams are required for
+        // CJK phrase queries; single-character grams only refine ranking.
+        std::map<int, double> scores;
         for (const auto& term : qr.terms) {
             auto it = inverted_index_.find(term);
             if (it != inverted_index_.end()) {
-                posting_lists.push_back(it->second);
-            } else {
-                posting_lists.push_back({}); // empty list = no matches
-            }
-        }
-
-        // Merge: intersect all posting lists (AND semantics)
-        std::vector<int> merged = posting_lists.empty() ? std::vector<int>{} : posting_lists[0];
-        for (size_t i = 1; i < posting_lists.size(); i++) {
-            merged = Intersect(merged, posting_lists[i]);
-        }
-
-        // Compute term frequency scores within merged docs
-        std::map<int, double> scores;
-        for (int doc_id : merged) {
-            double score = 0;
-            for (const auto& pl : posting_lists) {
-                if (std::binary_search(pl.begin(), pl.end(), doc_id)) {
-                    score += 1.0; // Simple TF: count matching terms
+                const double weight = (!IsAsciiTerm(term) && Utf8CharCount(term) >= 2) ? 3.0 : 1.0;
+                for (int doc_id : it->second) {
+                    if (has_required && candidates.count(doc_id) == 0) continue;
+                    scores[doc_id] += weight;
                 }
             }
-            scores[doc_id] = score;
         }
 
         // Sort by score descending
         std::vector<std::pair<int, double>> ranked(scores.begin(), scores.end());
         std::sort(ranked.begin(), ranked.end(),
-                  [](const auto& a, const auto& b) { return a.second > b.second; });
+                  [](const auto& a, const auto& b) {
+                      if (a.second != b.second) return a.second > b.second;
+                      return a.first < b.first;
+                  });
 
-        qr.total = static_cast<int>(ranked.size());
+        std::vector<SearchResult> visible_results;
+        for (const auto& item : ranked) {
+            SearchResult result = GetResult(item.first, qr.terms);
+            if (has_required && !ResultShowsQueryHit(result, required_terms)) continue;
+            visible_results.push_back(std::move(result));
+        }
 
-        // Paginate
+        qr.total = static_cast<int>(visible_results.size());
+
         int start = (page - 1) * per_page;
-        int end = std::min(start + per_page, static_cast<int>(ranked.size()));
+        int end = std::min(start + per_page, static_cast<int>(visible_results.size()));
 
         for (int i = start; i < end; i++) {
-            int doc_id = ranked[i].first;
-            qr.results.push_back(GetResult(doc_id));
+            qr.results.push_back(std::move(visible_results[i]));
         }
 
         auto t2 = std::chrono::steady_clock::now();
@@ -292,30 +315,13 @@ public:
      * Get page snapshot with keyword highlighting
      */
     std::string GetSnapshot(const std::string& url, const std::string& query) {
-        // Read raw page content from raw files
-        for (const auto& raw_file : raw_files_) {
-            std::ifstream ifs(raw_file, std::ios::binary);
-            if (!ifs) continue;
+        for (const auto& di : doc_infos_) {
+            std::string record = ReadRecord(di);
+            if (record.empty()) continue;
+            std::string record_url = GetHeaderLine(record, "url: ");
+            if (record_url != url) continue;
 
-            std::string content((std::istreambuf_iterator<char>(ifs)),
-                                std::istreambuf_iterator<char>());
-
-            // Find the URL in raw content
-            std::string url_prefix = "url: " + url;
-            size_t pos = content.find(url_prefix);
-            if (pos == std::string::npos) continue;
-
-            // Skip past the raw record header: version, url, date, ip, length lines,
-            // then HTTP response header, then blank line(s), then body
-            size_t body_start = content.find("\n\n", pos);
-            if (body_start == std::string::npos) continue;
-            body_start += 2;
-            size_t body = content.find("\n\n", body_start);
-            if (body != std::string::npos) body += 2;
-            else body = body_start;
-
-            // Extract raw HTML and convert to clean text
-            std::string html = content.substr(body);
+            std::string html = ExtractHttpBody(record);
             std::string clean = HtmlToPlainText(html);
 
             // Segment query and highlight terms
@@ -345,8 +351,7 @@ public:
                     if (same) {
                         // Check character boundary
                         result += "<mark>";
-                        for (size_t j = 0; j < term.size(); j++)
-                            result += clean[i+j];
+                        result += EscapeHtml(clean.substr(i, term.size()));
                         result += "</mark>";
                         i += term.size();
                         matched = true;
@@ -366,21 +371,10 @@ public:
                 }
             }
 
-            return "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
-                   "<title>Snapshot: " + url + "</title>"
-                   "<style>body{font-family:-apple-system,sans-serif;max-width:800px;"
-                   "margin:20px auto;padding:0 20px;line-height:1.8;color:#333}"
-                   "mark{background:#ffeb3b;color:#000;padding:0 2px}"
-                   "h2{font-size:18px;color:#666;margin-bottom:16px}"
-                   ".url-bar{color:#006621;font-size:14px;margin-bottom:20px;"
-                   "word-break:break-all;border-bottom:1px solid #eee;padding-bottom:12px}"
-                   "</style></head><body>"
-                   "<h2>Cached Snapshot</h2>"
-                   "<div class='url-bar'>" + url + "</div>"
-                   "<div>" + result + "</div></body></html>";
+            return RenderSnapshotPage(url, result, false);
         }
 
-        return "<html><body><h2>Snapshot not available</h2></body></html>";
+        return RenderSnapshotPage(url, "This page is not available in the local raw data files.", true);
     }
 
     // Convert HTML to clean plain text (strip tags, scripts, styles)
@@ -437,6 +431,60 @@ public:
         return clean.substr(s);
     }
 
+    static std::string EscapeHtml(const std::string& value) {
+        std::string escaped;
+        escaped.reserve(value.size());
+        for (char c : value) {
+            switch (c) {
+                case '&': escaped += "&amp;"; break;
+                case '<': escaped += "&lt;"; break;
+                case '>': escaped += "&gt;"; break;
+                case '"': escaped += "&quot;"; break;
+                case '\'': escaped += "&#39;"; break;
+                default: escaped += c;
+            }
+        }
+        return escaped;
+    }
+
+    static std::string RenderSnapshotPage(const std::string& url,
+                                          const std::string& body,
+                                          bool is_empty) {
+        const std::string safe_url = EscapeHtml(url);
+        const std::string status = is_empty ? "Snapshot unavailable" : "Cached snapshot";
+        const std::string content = is_empty ? EscapeHtml(body) : body;
+
+        return "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='UTF-8'>"
+               "<meta name='viewport' content='width=device-width, initial-scale=1.0'>"
+               "<title>" + status + "</title>"
+               "<style>"
+               ":root{--text:#121826;--muted:#5f6b7a;--border:#d9e0ea;"
+               "--surface:#ffffff;--soft:#f6f7f9;--accent:#0f766e;--highlight:#fff1a6}"
+               "*{box-sizing:border-box}"
+               "body{margin:0;background:var(--soft);color:var(--text);font-family:-apple-system,"
+               "BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,'Noto Sans SC',"
+               "'PingFang SC','Microsoft YaHei',sans-serif;line-height:1.75}"
+               ".wrap{width:min(900px,calc(100% - 32px));margin:28px auto;padding:28px;"
+               "background:var(--surface);border:1px solid var(--border);border-radius:8px}"
+               ".label{margin:0 0 6px;color:var(--accent);font-size:12px;font-weight:750;"
+               "letter-spacing:.08em;text-transform:uppercase}"
+               "h1{margin:0;font-size:24px;line-height:1.2;letter-spacing:0}"
+               ".url{margin:14px 0 24px;padding:12px;border:1px solid var(--border);"
+               "border-radius:8px;background:var(--soft);color:var(--muted);font-size:13px;"
+               "word-break:break-all}"
+               ".content{font-size:15px;white-space:pre-wrap}"
+               ".empty{color:var(--muted)}"
+               "mark{padding:0 2px;border-radius:3px;background:var(--highlight);color:inherit}"
+               "@media(max-width:640px){.wrap{width:calc(100% - 20px);margin:10px auto;padding:18px}"
+               "h1{font-size:20px}}"
+               "</style></head><body><main class='wrap'>"
+               "<p class='label'>TSE archive</p>"
+               "<h1>" + status + "</h1>"
+               "<div class='url'>" + safe_url + "</div>"
+               "<div class='content" + std::string(is_empty ? " empty" : "") + "'>" + content + "</div>"
+               "</main></body></html>";
+    }
+
 private:
     std::string data_dir_;
     std::vector<DocInfo> doc_infos_;
@@ -453,7 +501,29 @@ private:
         while (std::getline(ifs, line)) {
             DocInfo di{};
             std::istringstream iss(line);
-            if (iss >> di.doc_id >> di.offset >> di.checksum) {
+            std::string third;
+            if (!(iss >> di.doc_id >> di.offset >> third)) continue;
+            if (di.offset < 0) continue;
+
+            if (third.size() == 32) {
+                // Legacy format: doc_id offset checksum
+                di.length = 102400;
+                di.checksum = third;
+            } else {
+                // Current format: doc_id offset length checksum raw_file
+                try {
+                    di.length = std::stol(third);
+                } catch (...) {
+                    di.length = 102400;
+                }
+                iss >> di.checksum;
+                std::getline(iss, di.raw_file);
+                size_t first = di.raw_file.find_first_not_of(" \t");
+                if (first != std::string::npos) di.raw_file = di.raw_file.substr(first);
+                else di.raw_file.clear();
+            }
+
+            if (di.doc_id >= 0 && !di.checksum.empty()) {
                 doc_infos_.push_back(di);
             }
         }
@@ -488,22 +558,21 @@ private:
     }
 
     void FindRawFiles() {
-        // Look for Tianwang.raw.* files in data directory
-        // Simple approach: check common names
-        std::vector<std::string> candidates = {
-            data_dir_ + "/Tianwang.raw.2559638448",
-            data_dir_ + "/Tianwang.raw",
-        };
+        raw_files_.clear();
 
-        for (const auto& path : candidates) {
-            std::ifstream ifs(path);
-            if (ifs) {
-                raw_files_.push_back(path);
+        try {
+            for (const auto& entry : std::filesystem::directory_iterator(data_dir_)) {
+                if (!entry.is_regular_file()) continue;
+                const std::string name = entry.path().filename().string();
+                if (name.rfind("Tianwang.raw.", 0) == 0 || name == "Tianwang.raw") {
+                    raw_files_.push_back(entry.path().string());
+                }
             }
+        } catch (...) {
+            // Keep compatibility with non-directory data paths.
         }
 
-        // Also scan for any Tianwang.raw.* files
-        // (skip full directory scan for simplicity)
+        std::sort(raw_files_.begin(), raw_files_.end());
     }
 
     std::vector<int> Intersect(const std::vector<int>& a, const std::vector<int>& b) {
@@ -518,59 +587,90 @@ private:
         return result;
     }
 
-    SearchResult GetResult(int doc_id) {
+    static std::string GetHeaderLine(const std::string& s, const std::string& key) {
+        size_t p = s.find(key);
+        if (p == std::string::npos) return "";
+        p += key.size();
+        size_t end = s.find('\n', p);
+        std::string value = s.substr(p, end - p);
+        if (!value.empty() && value.back() == '\r') value.pop_back();
+        return value;
+    }
+
+    std::string ReadRecord(const DocInfo& info) const {
+        std::vector<std::string> candidates;
+        if (!info.raw_file.empty()) {
+            candidates.push_back(data_dir_ + "/" + info.raw_file);
+            candidates.push_back(info.raw_file);
+        } else {
+            candidates = raw_files_;
+        }
+
+        for (const auto& raw_file : candidates) {
+            std::ifstream ifs(raw_file, std::ios::binary);
+            if (!ifs) continue;
+
+            ifs.seekg(info.offset);
+            const long length = info.length > 0 ? info.length : 102400;
+            std::string record(static_cast<size_t>(length), '\0');
+            ifs.read(record.data(), record.size());
+            record.resize(static_cast<size_t>(ifs.gcount()));
+            return record;
+        }
+        return "";
+    }
+
+    static std::string ExtractHttpBody(const std::string& record) {
+        size_t meta_end = record.find("\n\n");
+        size_t meta_skip = 2;
+        if (meta_end == std::string::npos) {
+            meta_end = record.find("\r\n\r\n");
+            meta_skip = 4;
+        }
+        if (meta_end == std::string::npos) return record;
+
+        size_t http_start = meta_end + meta_skip;
+        size_t header_end = record.find("\r\n\r\n", http_start);
+        size_t header_skip = 4;
+        if (header_end == std::string::npos) {
+            header_end = record.find("\n\n", http_start);
+            header_skip = 2;
+        }
+        if (header_end == std::string::npos) return record.substr(http_start);
+        return record.substr(header_end + header_skip);
+    }
+
+    static bool ResultShowsQueryHit(const SearchResult& result,
+                                    const std::vector<std::string>& required_terms) {
+        const std::string visible = result.title + " " + result.snippet;
+        for (const auto& term : required_terms) {
+            if (visible.find(term) != std::string::npos) return true;
+        }
+        return false;
+    }
+
+    SearchResult GetResult(int doc_id, const std::vector<std::string>& terms) {
         SearchResult sr;
 
-        // Look up offset in Doc.idx
-        long offset = -1;
+        // Look up source file and offset in Doc.idx.
+        const DocInfo* info = nullptr;
         for (const auto& di : doc_infos_) {
             if (di.doc_id == doc_id) {
-                offset = di.offset;
+                info = &di;
                 break;
             }
         }
 
-        if (offset >= 0) {
-            // Read from raw files
-            for (const auto& raw_file : raw_files_) {
-                std::ifstream ifs(raw_file, std::ios::binary);
-                if (!ifs) continue;
-
-                ifs.seekg(offset);
-                std::string record;
-                // Read until next record or EOF (heuristic: ~100KB per record)
-                char buf[102400];
-                ifs.read(buf, sizeof(buf));
-                size_t n = ifs.gcount();
-                record.assign(buf, n);
-
-                // Parse: version/url/date/ip/length/headers/content
-                auto get_line = [](const std::string& s, const std::string& key) -> std::string {
-                    size_t p = s.find(key);
-                    if (p == std::string::npos) return "";
-                    p += key.size();
-                    size_t end = s.find('\n', p);
-                    return s.substr(p, end - p);
-                };
-
-                std::string url = get_line(record, "url: ");
-                if (url.empty()) continue;
-
-                // Strip version line
-                size_t body_start = record.find("\n\n");
-                if (body_start == std::string::npos) continue;
-                body_start += 2;
-                size_t body = record.find("\n\n", body_start);
-                if (body != std::string::npos) body += 2;
-                else body = body_start;
-
-                std::string content = record.substr(body);
+        if (info && info->offset >= 0) {
+            std::string record = ReadRecord(*info);
+            if (!record.empty()) {
+                std::string url = GetHeaderLine(record, "url: ");
+                std::string content = ExtractHttpBody(record);
 
                 sr.url = url;
                 sr.title = ExtractTitle(content);
-                sr.snippet = GenerateSnippet(content, sr.title);
+                sr.snippet = GenerateSnippet(content, terms);
                 sr.size = static_cast<long>(content.size());
-                break;
             }
         }
 
@@ -633,51 +733,60 @@ private:
         return result.substr(s, e - s + 1);
     }
 
-    std::string GenerateSnippet(const std::string& html, const std::string& title) {
-        // Strip all HTML: tags, <style> blocks, <script> blocks
-        std::string text;
-        bool in_tag = false, in_style = false, in_script = false;
-        for (size_t i = 0; i < html.size(); i++) {
-            char c = html[i];
-            if (c == '<') {
-                in_tag = true;
-                if (i + 8 <= html.size()) {
-                    std::string t = html.substr(i, 8);
-                    auto tolower = [](unsigned char ch) { return std::tolower(ch); };
-                    std::transform(t.begin(), t.end(), t.begin(), tolower);
-                    if (t.find("<style") == 0) in_style = true;
-                    if (t.find("<script") == 0) in_script = true;
-                    if (t.find("</style") == 0) { in_style = false; in_tag = false; i += 7; continue; }
-                    if (t.find("</script") == 0) { in_script = false; in_tag = false; i += 8; continue; }
-                }
-                continue;
+    std::string GenerateSnippet(const std::string& html, const std::vector<std::string>& terms) {
+        std::string clean = HtmlToPlainText(html);
+        if (clean.empty()) return "";
+
+        std::vector<std::string> highlight_terms;
+        for (const auto& term : terms) {
+            if (!IsAsciiTerm(term) && Utf8CharCount(term) >= 2) {
+                highlight_terms.push_back(term);
+            } else if (IsAsciiTerm(term) && term.size() >= 2) {
+                highlight_terms.push_back(term);
             }
-            if (in_tag) {
-                if (c == '>') in_tag = false;
-                continue;
-            }
-            if (!in_tag && !in_style && !in_script) {
-                text += c;
+        }
+        std::sort(highlight_terms.begin(), highlight_terms.end(),
+                  [](const auto& a, const auto& b) { return a.size() > b.size(); });
+
+        size_t hit = std::string::npos;
+        for (const auto& term : highlight_terms) {
+            hit = clean.find(term);
+            if (hit != std::string::npos) break;
+        }
+
+        size_t start = 0;
+        if (hit != std::string::npos) {
+            start = hit > 80 ? hit - 80 : 0;
+            while (start > 0 && (static_cast<unsigned char>(clean[start]) & 0xC0) == 0x80) {
+                start++;
             }
         }
 
-        // Collapse whitespace
-        std::string clean;
-        bool last_was_space = false;
-        for (char c : text) {
-            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
-                if (!last_was_space) { clean += ' '; last_was_space = true; }
-            } else {
-                clean += c;
-                last_was_space = false;
+        std::string snippet = clean.substr(start, 240);
+        if (start > 0) snippet = "..." + snippet;
+        if (start + 240 < clean.size()) snippet += "...";
+
+        std::string out;
+        for (size_t i = 0; i < snippet.size();) {
+            bool matched = false;
+            for (const auto& term : highlight_terms) {
+                if (term.empty() || i + term.size() > snippet.size()) continue;
+                if (snippet.compare(i, term.size(), term) == 0) {
+                    out += "<mark>" + EscapeHtml(term) + "</mark>";
+                    i += term.size();
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                int len = Utf8CharLen(static_cast<unsigned char>(snippet[i]));
+                if (len < 1 || i + static_cast<size_t>(len) > snippet.size()) len = 1;
+                out += EscapeHtml(snippet.substr(i, static_cast<size_t>(len)));
+                i += static_cast<size_t>(len);
             }
         }
-        // Trim and limit
-        size_t s = clean.find_first_not_of(' ');
-        if (s == std::string::npos) return "";
-        clean = clean.substr(s);
-        if (clean.size() > 200) clean = clean.substr(0, 200);
-        return clean;
+
+        return out;
     }
 };
 

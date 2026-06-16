@@ -8,12 +8,11 @@ TSE implements a complete search engine pipeline: **crawl → index → serve**.
 
 ```bash
 # Build
-mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-cmake --build . -j$(sysctl -n hw.logicalcpu)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(sysctl -n hw.logicalcpu)
 
 # Start the web server
-./tse-serve --web ../web --port 8888
+./build/tse-serve --web web --port 8888
 ```
 
 Open **http://localhost:8888/** in your browser.
@@ -41,10 +40,10 @@ Build a searchable index from crawled pages:
 ```bash
 # Step 1: Create document index
 ./tse-docindex
-# Output: Data/Doc.idx, Data/Url.idx
+# Output: Doc.idx, Url.idx, DocId2Url.idx
 
 # Step 2: Sort and deduplicate URLs
-sort Data/Url.idx | uniq > Data/Url.idx.sort_uniq
+sort Url.idx | uniq > Url.idx.sort_uniq
 
 # Step 3: Segment documents (Chinese word segmentation)
 ./tse-docsegment Tianwang.raw.*
@@ -57,16 +56,38 @@ LANG=en ./tse-fidx Tianwang.raw.*.seg > moon.fidx
 sort moon.fidx > moon.fidx.sort
 
 # Step 6: Create inverted index (term → docID list)
-./tse-iidx moon.fidx.sort > Data/sun.iidx
+./tse-iidx moon.fidx.sort > sun.iidx
 ```
+
+`tse-docindex` scans `Tianwang.raw.*` in the current directory when no files are
+passed explicitly. The indexing tools support the multiple raw files produced by
+the crawler's worker threads.
 
 ### 3. Serving — `./tse-serve`
 
 An embedded HTTP server loads the index and provides a modern web search interface.
 
 ```
-./tse-serve --data ./Data --web ../web --port 8888
+./build/tse-serve --data ./Data --web web --port 8888
 ```
+
+If you build and crawl from `build/`, the generated index files live there:
+
+```bash
+./build/tse-serve --data build --web web --port 8888
+```
+
+## Validation
+
+Run the smoke checks after changing build files, server code, or the web UI:
+
+```bash
+./scripts/smoke.sh
+```
+
+The smoke script configures CMake, builds the binaries, verifies `tse-serve --help`,
+and checks that the static web assets are present. The repository does not currently
+include a unit-test suite.
 
 ## Project Structure
 
@@ -99,16 +120,20 @@ TSE/
 │   ├── index.html          # Search interface
 │   ├── style.css           # Modern styling
 │   └── app.js              # Client-side search
-└── vendor/                 # Third-party code
+└── scripts/                # Smoke checks and project utilities
 ```
+
+The historical CGI-era UI is kept under `index/public_html/` for reference only.
+The embedded server serves the modern UI from `web/`.
 
 ## Modernizations
 
 - **macOS Apple Silicon** — compiles and runs natively
 - **C++17** — modern standard, cleaner code
 - **CMake** — cross-platform build system
+- **Automatic flex generation** — lexer sources are generated in the build tree
 - **Embedded HTTP server** — replaces 2003 CGI model
-- **Modern web UI** — HTML5, CSS3, AJAX search
+- **Modern web UI** — responsive HTML5/CSS3/AJAX search with cached snapshots
 - **UTF-8** — full UTF-8 support throughout
 
 ## Requirements

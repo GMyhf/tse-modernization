@@ -1,178 +1,268 @@
 #include <algorithm>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
+#include <sstream>
+#include <string>
 #include <vector>
 
-#include "Md5.h"
-#include "Url.h"
 #include "Document.h"
-#include "ChSeg/Dict.h"
-#include "ChSeg/HzSeg.h"
+#include "Md5.h"
 #include "StrFun.h"
-
-// CDict moved into main below
+#include "Url.h"
 
 using namespace std;
 
 const unsigned int HEADER_BUF_SIZE = 1024;
-//const unsigned int MAX_DOC_ID = 12932;		// you should change according "Doc.idx"
-const unsigned int MAX_DOC_ID = 21312;
+const size_t MAX_SEGMENT_BYTES = 4 * 1024;
+const string SEPARATOR("/  ");
+
+namespace {
+
+struct DocEntry {
+    int doc_id = -1;
+    long pos = -1;
+    int length = 0;
+    string checksum;
+    string raw_file;
+};
+
+vector<string> DiscoverRawFiles(int argc, char* argv[]) {
+    vector<string> files;
+    for (int i = 1; i < argc; i++) {
+        files.emplace_back(argv[i]);
+    }
+
+    if (!files.empty()) return files;
+
+    for (const auto& entry : filesystem::directory_iterator(filesystem::current_path())) {
+        if (!entry.is_regular_file()) continue;
+        const string name = entry.path().filename().string();
+        if (name.rfind("Tianwang.raw.", 0) == 0 || name == "Tianwang.raw") {
+            files.push_back(name);
+        }
+    }
+
+    sort(files.begin(), files.end());
+    return files;
+}
+
+vector<DocEntry> LoadDocIndex() {
+    ifstream ifsDoc("Doc.idx");
+    if (!ifsDoc) {
+        cerr << "Cannot open Doc.idx for input\n";
+        return {};
+    }
+
+    vector<DocEntry> docs;
+    string line;
+    while (getline(ifsDoc, line)) {
+        if (line.empty()) continue;
+
+        istringstream iss(line);
+        DocEntry doc;
+        iss >> doc.doc_id >> doc.pos >> doc.length >> doc.checksum;
+        getline(iss, doc.raw_file);
+        size_t first = doc.raw_file.find_first_not_of(" \t");
+        if (first != string::npos) doc.raw_file = doc.raw_file.substr(first);
+        else doc.raw_file.clear();
+
+        if (doc.doc_id < 0 || doc.pos < 0 || doc.checksum == "EOF") continue;
+        docs.push_back(doc);
+    }
+
+    return docs;
+}
+
+int Utf8CharLen(unsigned char byte) {
+    if (byte < 0x80) return 1;
+    if (byte < 0xC0) return 1;
+    if (byte < 0xE0) return 2;
+    if (byte < 0xF0) return 3;
+    if (byte < 0xF8) return 4;
+    return 1;
+}
+
+bool IsAsciiWordChar(unsigned char ch) {
+    return std::isalnum(ch) || ch == '_' || ch == '-';
+}
+
+void AppendTerm(string& out, const string& term) {
+    if (!term.empty()) out += term + SEPARATOR;
+}
+
+void AppendCjkNgrams(string& out, const vector<string>& chars) {
+    const size_t max_ngram = 4;
+    for (size_t i = 0; i < chars.size(); i++) {
+        string term;
+        for (size_t n = 1; n <= max_ngram && i + n <= chars.size(); n++) {
+            term += chars[i + n - 1];
+            AppendTerm(out, term);
+        }
+    }
+}
+
+string FastSegmentText(const string& text) {
+    string out;
+    string ascii;
+    vector<string> cjk_chars;
+
+    auto flush_ascii = [&]() {
+        if (!ascii.empty()) {
+            transform(ascii.begin(), ascii.end(), ascii.begin(),
+                      [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            AppendTerm(out, ascii);
+            ascii.clear();
+        }
+    };
+
+    auto flush_cjk = [&]() {
+        if (!cjk_chars.empty()) {
+            AppendCjkNgrams(out, cjk_chars);
+            cjk_chars.clear();
+        }
+    };
+
+    for (size_t i = 0; i < text.size();) {
+        unsigned char ch = static_cast<unsigned char>(text[i]);
+        if (ch < 0x80) {
+            flush_cjk();
+            if (IsAsciiWordChar(ch)) {
+                ascii += static_cast<char>(ch);
+            } else {
+                flush_ascii();
+            }
+            i++;
+            continue;
+        }
+
+        flush_ascii();
+        int len = Utf8CharLen(ch);
+        if (len < 1 || i + static_cast<size_t>(len) > text.size()) len = 1;
+        cjk_chars.push_back(text.substr(i, static_cast<size_t>(len)));
+        i += static_cast<size_t>(len);
+    }
+
+    flush_ascii();
+    flush_cjk();
+    return out;
+}
+
+} // namespace
 
 int main(int argc, char* argv[])
 {
-	CDict iDict;
-	string strLine, strFileName=argv[1];
-	CUrl iUrl;
-	vector<CUrl> vecCUrl;
-	CDocument iDocument;
-	vector<CDocument> vecCDocument;
-	unsigned int docId = 0;
+    CDocument iDocument;
 
-	//ifstream ifs("Tianwang.raw.2559638448");
-	ifstream ifs(strFileName.c_str());
-	if (!ifs) {
-		cerr << "Cannot open tianwang.img.info for input\n";
-                return -1;
+    const vector<string> requested_files = DiscoverRawFiles(argc, argv);
+    if (requested_files.empty()) {
+        cerr << "Cannot find Tianwang.raw.* input files in current directory\n";
+        cerr << "Usage: " << argv[0] << " [Tianwang.raw ...]\n";
+        return -1;
+    }
+
+    set<string> requested(requested_files.begin(), requested_files.end());
+    vector<DocEntry> docs = LoadDocIndex();
+    if (docs.empty()) return -1;
+
+    map<string, ofstream> outputs;
+    map<string, ifstream> inputs;
+    map<string, int> segmented_counts;
+
+    for (const auto& raw_file : requested_files) {
+        inputs.emplace(piecewise_construct,
+                       forward_as_tuple(raw_file),
+                       forward_as_tuple(raw_file, ios::binary));
+        if (!inputs[raw_file]) {
+            cerr << "Cannot open " << raw_file << " for input\n";
+            return -1;
         }
 
-	ifstream ifsUrl("Url.idx.sort_uniq");
-        if (!ifsUrl) {
-                cerr << "Cannot open Url.idx.sort_uniq for input\n";
-                return -1;
+        outputs.emplace(piecewise_construct,
+                        forward_as_tuple(raw_file),
+                        forward_as_tuple(raw_file + ".seg", ios::in|ios::out|ios::trunc|ios::binary));
+        if (!outputs[raw_file]) {
+            cerr << "Cannot open " << raw_file << ".seg for output\n";
+            return -1;
         }
-	ifstream ifsDoc("Doc.idx");
-        if (!ifsDoc) {
-                cerr << "Cannot open Doc.idx for input\n";
-                return -1;
+        segmented_counts[raw_file] = 0;
+    }
+
+    for (const auto& doc : docs) {
+        string raw_file = doc.raw_file;
+        if (raw_file.empty()) {
+            if (requested_files.size() != 1) continue;
+            raw_file = requested_files.front();
+        }
+        if (!requested.count(raw_file)) continue;
+
+        ifstream& ifs = inputs[raw_file];
+        ofstream& fout = outputs[raw_file];
+
+        int length = doc.length;
+        if (length <= 0) continue;
+
+        vector<char> content(length + 1, 0);
+        ifs.clear();
+        ifs.seekg(doc.pos);
+        ifs.read(content.data(), length);
+        if (ifs.gcount() <= 0) continue;
+
+        string record(content.data(), static_cast<size_t>(ifs.gcount()));
+        if (record.find("Content-Type: text/html") == string::npos &&
+            record.find("Content-Type: text/plain") == string::npos &&
+            record.find("content-type: text/html") == string::npos &&
+            record.find("content-type: text/plain") == string::npos) {
+            continue;
         }
 
-	while (getline(ifsUrl,strLine)){
-		char chksum[33];
-		int  docid;
+        char *s = content.data();
 
-		memset(chksum, 0, 33);
-		sscanf( strLine.c_str(), "%s%d", chksum, &docid );
-		iUrl.m_sChecksum = chksum;
-		iUrl.m_nDocId = docid;
-		vecCUrl.push_back(iUrl);
-	}
+        int bytesRead = 0, newlines = 0;
+        while (newlines != 2 && bytesRead != static_cast<int>(HEADER_BUF_SIZE) - 1 && *s) {
+            if (*s == '\n')
+                newlines++;
+            else if (*s != '\r')
+                newlines = 0;
+            s++;
+            bytesRead++;
+        }
+        if (bytesRead == static_cast<int>(HEADER_BUF_SIZE) - 1) continue;
 
-	while (getline(ifsDoc,strLine)){
-		int docid,pos,length;
-		char chksum[33];
+        bytesRead = 0;
+        newlines = 0;
+        while (newlines != 2 && bytesRead != static_cast<int>(HEADER_BUF_SIZE) - 1 && *s) {
+            if (*s == '\n')
+                newlines++;
+            else if (*s != '\r')
+                newlines = 0;
+            s++;
+            bytesRead++;
+        }
+        if (bytesRead == static_cast<int>(HEADER_BUF_SIZE) - 1) continue;
 
-		memset(chksum, 0, 33);
-		sscanf( strLine.c_str(), "%d%d%d%s", &docid, &pos, &length,chksum );
-		iDocument.m_nDocId = docid;
-		iDocument.m_nPos = pos;
-		iDocument.m_nLength = length;
-		iDocument.m_sChecksum = chksum;
-		vecCDocument.push_back(iDocument);
-	}
+        iDocument.RemoveTags(s);
+        string strLine = s;
+        if (strLine.size() > MAX_SEGMENT_BYTES) {
+            strLine.resize(MAX_SEGMENT_BYTES);
+        }
 
-/*
-	// find page according to a url
-	// ===================================
-	string c,key;
-	cin >> c;
-	if( c == "c" ) return(0);
+        CStrFun::ReplaceStr(strLine, "&nbsp;", " ");
+        CStrFun::EmptyStr(strLine);
 
+        strLine = FastSegmentText(strLine);
+        fout << doc.doc_id << endl << strLine << endl;
+        segmented_counts[raw_file]++;
+    }
 
-	CMD5 iMD5;
-	iMD5.GenerateMD5( (unsigned char*)c.c_str(), c.size() );
-	key = iMD5.ToString();
-
-	int low=0, high = vecCUrl.size()-1, mid = 0;
-
-	cout << "url: " << c << " len: " << c.size() << endl;
-	cout << "md5: " << key << endl;
-	cout << "high: " << high << endl;
-
-	bool bFound = false;
-	while (low <= high ){
-		mid = (low+high)/2;
-
-		if ( key == vecCUrl[mid].m_sChecksum ){
-			docId = vecCUrl[mid].m_nDocId;
-			// cout << docId << endl;
-			bFound = true;
-			break;
-		} else if ( key < vecCUrl[mid].m_sChecksum ){
-			high = mid -1;
-		} else {
-			low = mid + 1;
-		}
-	}
-
-	if (!bFound){ 
-		cout << "not found" << endl;
-		return(0);
-	}
-
-	return(0);
-	//==============================
-*/
-
-
-	strFileName += ".seg";
-	ofstream fout(strFileName.c_str(), ios::in|ios::out|ios::trunc|ios::binary);
-	unsigned int maxDocId = vecCDocument.size() > 1 ? vecCDocument.size() - 1 : 0;
-	for ( docId=0; docId<maxDocId; docId++ ){
-
-		// find document according to docId
-		int length = vecCDocument[docId+1].m_nPos - vecCDocument[docId].m_nPos -1;
-		char *pContent = new char[length+1];
-		memset(pContent, 0, length+1);
-		ifs.seekg(vecCDocument[docId].m_nPos);
-		ifs.read(pContent, length);
-
-		char *s;
-		s = pContent;
-
-		// skip Head
-		int bytesRead = 0,newlines = 0;
-		while (newlines != 2 && bytesRead != HEADER_BUF_SIZE-1) {
-			if (*s == '\n')
-				newlines++;
-			else
-				newlines = 0;
-			s++;
-			bytesRead++;
-		}
-		if (bytesRead == HEADER_BUF_SIZE-1) continue;
-
-
-		// skip header
-		bytesRead = 0,newlines = 0;
-		while (newlines != 2 && bytesRead != HEADER_BUF_SIZE-1) {
-			if (*s == '\n')
-				newlines++;
-			else
-				newlines = 0;
-			s++;
-			bytesRead++;
-		}
-		if (bytesRead == HEADER_BUF_SIZE-1) continue;
-
-		//iDocument.m_sBody = s;
-		iDocument.RemoveTags(s);
-		iDocument.m_sBodyNoTags = s;
-
-		delete[] pContent;
-		string strLine = iDocument.m_sBodyNoTags;
-
-                CStrFun::ReplaceStr(strLine, "&nbsp;", " ");
-		CStrFun::EmptyStr(strLine); // set " \t\r\n" to " "
-
-
-		// segment the document
-		CHzSeg iHzSeg;
-		strLine = iHzSeg.SegmentSentenceMM(iDict,strLine);
-		fout << docId << endl << strLine;
-		fout << endl;
-		
-	}
-
-	return(0);
+    int total = 0;
+    for (const auto& [raw_file, count] : segmented_counts) {
+        cout << "Segmented " << count << " documents from " << raw_file << endl;
+        total += count;
+    }
+    cout << "Segmented " << total << " documents total\n";
+    return 0;
 }
