@@ -5,12 +5,38 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Work around Xcode CLT C++ header path issue on some macOS installs.
+# The compiler searches .../usr/include/c++/v1 but the real headers
+# live under the SDK.  Use xcrun to find the SDK and add its C++
+# include directory.  Harmless no-op when the path is already correct.
+execute_process(COMMAND xcrun --sdk macosx --show-sdk-path
+    OUTPUT_VARIABLE MACOS_SDK_PATH
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+if(MACOS_SDK_PATH AND EXISTS "${MACOS_SDK_PATH}/usr/include/c++/v1/iostream")
+    add_compile_options(-I "${MACOS_SDK_PATH}/usr/include/c++/v1")
+endif()
+
 # Dependencies
 find_package(ZLIB REQUIRED)
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 
 find_package(FLEX REQUIRED)
+
+# === Shared utility library (Md5, StrFun) ===
+# These sources were duplicated between tse/ and index/; unified here.
+add_library(tse_shared STATIC
+    shared/Md5.cpp
+    shared/StrFun.cpp
+)
+target_include_directories(tse_shared PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/shared
+)
+target_compile_options(tse_shared PRIVATE
+    -Wall -Wextra -Wno-unused-parameter
+    -Wno-deprecated-non-prototype
+)
 
 # ------------------------------------------------------------------
 # Generate flex lexers in the build tree. The generated C files are
@@ -76,8 +102,6 @@ set(CRAWL_SOURCES
     tse/Http.cpp
     tse/Page.cpp
     tse/Url.cpp
-    tse/Md5.cpp
-    tse/StrFun.cpp
     tse/Search.cpp
     tse/DataEngine.cpp
     tse/DatabaseEngine.cpp
@@ -96,6 +120,7 @@ target_include_directories(tse PRIVATE
 )
 
 target_link_libraries(tse PRIVATE
+    tse_shared
     tse_stack
     tse_misc
     tse_uri_lex
@@ -129,8 +154,6 @@ target_include_directories(tse_chseg PUBLIC
 # Index module shared sources (NOT the same as tse/ versions)
 set(INDEX_COMMON
     index/Url.cpp
-    index/Md5.cpp
-    index/StrFun.cpp
     index/Document.cpp
 )
 
@@ -142,6 +165,7 @@ add_executable(tse-docindex
 target_include_directories(tse-docindex PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/index
 )
+target_link_libraries(tse-docindex PRIVATE tse_shared)
 target_compile_options(tse-docindex PRIVATE
     -Wall -Wextra -Wno-unused-parameter
 )
@@ -155,7 +179,7 @@ target_include_directories(tse-docsegment PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/index
     ${CMAKE_CURRENT_SOURCE_DIR}/index/ChSeg
 )
-target_link_libraries(tse-docsegment PRIVATE tse_chseg)
+target_link_libraries(tse-docsegment PRIVATE tse_chseg tse_shared)
 target_compile_options(tse-docsegment PRIVATE
     -Wall -Wextra -Wno-unused-parameter
 )
@@ -183,6 +207,19 @@ target_compile_options(tse-iidx PRIVATE
 )
 
 # === TSE Search Server ===
+
+# Unit tests
+add_executable(tse-tests
+    tests/test_search_engine.cpp
+)
+target_include_directories(tse-tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/serve
+)
+target_compile_options(tse-tests PRIVATE
+    -Wall -Wextra -Wno-unused-parameter
+    -std=c++17
+)
+
 add_executable(tse-serve
     serve/main.cpp
 )

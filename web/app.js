@@ -90,17 +90,17 @@ async function doSearch(query, page) {
   try {
     const response = await fetch(`/api/search?q=${encodeURIComponent(query)}&p=${page}`);
     if (!response.ok) {
-      showState('error', 'Search failed', `The server returned HTTP ${response.status}.`);
+      showState('error', '搜索失败', `服务器返回 HTTP ${response.status}。`);
       return;
     }
 
     const data = await response.json();
     renderSearchData(data, query, page);
   } catch (error) {
-    showState('error', 'Search failed', error.message || 'Unable to reach the local search server.');
+    showState('error', '搜索失败', error.message || '无法连接到搜索服务器。');
   } finally {
     els.submit.disabled = false;
-    els.submit.textContent = 'Search';
+    els.submit.textContent = '搜索';
     els.resultsPanel.setAttribute('aria-busy', 'false');
   }
 }
@@ -112,8 +112,8 @@ function renderSearchData(data, query, page) {
   const end = Math.min(page * RESULTS_PER_PAGE, total);
 
   els.stats.textContent = total
-    ? `${start}-${end} of ${formatNumber(total)} results in ${elapsed.toFixed(1)} ms`
-    : `No results for "${query}"`;
+    ? `${start}-${end} / ${formatNumber(total)} 条结果，耗时 ${elapsed.toFixed(1)} ms`
+    : `未找到 "${query}" 的相关结果`;
 
   els.queryPill.textContent = query;
   els.queryPill.classList.remove('hidden');
@@ -125,7 +125,7 @@ function renderSearchData(data, query, page) {
       .join('');
   } else {
     els.results.innerHTML = '';
-    showState('empty', 'No matching pages', 'Try a broader term or build an index with crawled data first.', false);
+    showState('empty', '未找到匹配页面', '尝试更宽泛的关键词，或者先用爬取数据构建索引。', false);
   }
 
   const totalPages = Math.ceil(total / RESULTS_PER_PAGE);
@@ -142,7 +142,7 @@ function renderResult(result, rank) {
   const rawUrl = result.url || '';
   const url = escapeHtml(rawUrl);
   const title = escapeHtml(result.title || rawUrl || '(no title)');
-  const snippet = sanitizeSnippet(result.snippet || 'No preview text is available for this page.');
+  const snippet = sanitizeSnippet(result.snippet || '该页面无可用预览文本。');
   const size = result.size ? `<span>${formatSize(result.size)}</span>` : '';
   const host = escapeHtml(getHost(rawUrl) || rawUrl);
 
@@ -157,7 +157,7 @@ function renderResult(result, rank) {
       </div>
       <div class="result-snippet">${snippet}</div>
       <div class="result-meta">
-        <a href="#" class="snapshot-link" data-url="${escapeHtml(encodeURIComponent(rawUrl))}">Cached snapshot</a>
+        <a href="#" class="snapshot-link" data-url="${escapeHtml(encodeURIComponent(rawUrl))}">缓存快照</a>
         ${size}
       </div>
     </li>`;
@@ -171,7 +171,7 @@ function renderPagination(current, total) {
 
   const parts = [];
   if (current > 1) {
-    parts.push(`<a href="#" class="page-link" data-page="${current - 1}">Previous</a>`);
+    parts.push(`<a href="#" class="page-link" data-page="${current - 1}">上一页</a>`);
   }
 
   for (let page = start; page <= end; page++) {
@@ -183,7 +183,7 @@ function renderPagination(current, total) {
   }
 
   if (current < total) {
-    parts.push(`<a href="#" class="page-link" data-page="${current + 1}">Next</a>`);
+    parts.push(`<a href="#" class="page-link" data-page="${current + 1}">下一页</a>`);
   }
 
   return parts.join('');
@@ -191,15 +191,15 @@ function renderPagination(current, total) {
 
 function setLoading(query) {
   els.submit.disabled = true;
-  els.submit.textContent = 'Searching...';
+  els.submit.textContent = '搜索中...';
   els.resultsPanel.setAttribute('aria-busy', 'true');
   els.results.innerHTML = '';
   els.pagination.classList.add('hidden');
   els.pagination.innerHTML = '';
   els.queryPill.textContent = query;
   els.queryPill.classList.remove('hidden');
-  els.stats.textContent = 'Searching local index...';
-  showState('loading', 'Searching index', 'Looking up matching documents and cached metadata.', true);
+  els.stats.textContent = '正在搜索本地索引...';
+  showState('loading', '搜索索引中', '正在查找匹配的文档和缓存元数据。', true);
 }
 
 function showState(kind, title, message, keepResultsHidden = true) {
@@ -215,16 +215,16 @@ function showState(kind, title, message, keepResultsHidden = true) {
 function resetSearch() {
   currentQuery = '';
   currentPage = 1;
-  els.stats.textContent = 'Enter a query to search the index.';
+  els.stats.textContent = '输入关键词开始搜索。';
   els.queryPill.classList.add('hidden');
   els.results.innerHTML = '';
   els.pagination.classList.add('hidden');
-  showState('empty', 'Ready to search', 'Results will appear here with cached snapshots when index data is available.');
+  showState('empty', '准备搜索', '索引数据就绪后，搜索结果和缓存快照将在此显示。');
 }
 
 function openSnapshot(encodedUrl) {
   const decodedUrl = safeDecode(encodedUrl);
-  els.snapshotUrl.textContent = decodedUrl || 'Cached page';
+  els.snapshotUrl.textContent = decodedUrl || '缓存页面';
   els.snapshotLoading.classList.remove('hidden');
   els.snapshotFrame.src = `/api/snapshot?url=${encodedUrl}&word=${encodeURIComponent(currentQuery)}`;
   els.overlay.classList.remove('hidden');
@@ -235,7 +235,7 @@ function openSnapshot(encodedUrl) {
 function closeSnapshot() {
   els.overlay.classList.add('hidden');
   els.snapshotFrame.src = 'about:blank';
-  els.snapshotUrl.textContent = 'Loading snapshot...';
+  els.snapshotUrl.textContent = '正在加载快照...';
   document.body.style.overflow = '';
 }
 

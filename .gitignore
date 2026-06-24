@@ -46,3 +46,17 @@ tse/repli
 # Large original tarballs
 *.tar.gz
 *.mp3
+
+# Demo crawled data (large, from external sites)
+demo/Data/
+demo/*.seg
+demo/moon.*
+demo/sun.iidx
+demo/Doc.idx*
+demo/Url.idx*
+demo/visited.all
+demo/Link4SE.raw.*
+demo/Tianwang.raw.*
+demo/WebData.*
+demo/repli
+demo/tse_unreachHost.list

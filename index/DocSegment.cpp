@@ -215,7 +215,9 @@ int main(int argc, char* argv[])
         if (record.find("Content-Type: text/html") == string::npos &&
             record.find("Content-Type: text/plain") == string::npos &&
             record.find("content-type: text/html") == string::npos &&
-            record.find("content-type: text/plain") == string::npos) {
+            record.find("content-type: text/plain") == string::npos &&
+            record.find("Content-type: text/html") == string::npos &&
+            record.find("Content-type: text/plain") == string::npos) {
             continue;
         }
 

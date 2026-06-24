@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>TSE Search</title>
+<title>TSE 搜索引擎</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -16,15 +16,15 @@
         <span class="brand-subtitle">Tiny Search Engine</span>
       </span>
     </a>
-    <span class="system-badge">Crawl -> Index -> Serve</span>
+    <span class="system-badge">爬取 → 索引 → 服务</span>
   </header>
 
   <main>
     <section class="search-panel" aria-labelledby="search-title">
       <div class="search-copy">
-        <p class="eyebrow">Peking University NetLab archive</p>
-        <h1 id="search-title">Search the local TSE index</h1>
-        <p>Explore crawled pages, inspect cached snapshots, and verify the classic search pipeline through a modern interface.</p>
+        <p class="eyebrow">北京大学网络实验室 存档</p>
+        <h1 id="search-title">本地 TSE 索引搜索</h1>
+        <p>浏览已爬取页面，查看缓存快照，通过现代化界面体验经典搜索引擎管线。</p>
       </div>
 
       <form id="search-form" class="search-box" role="search">
@@ -35,16 +35,16 @@
             <path d="m16.5 16.5 4 4"></path>
           </svg>
         </span>
-        <input type="text" id="q" name="q" placeholder="Search terms or URLs" autofocus autocomplete="off">
-        <button type="submit" id="search-submit">Search</button>
+        <input type="text" id="q" name="q" placeholder="输入搜索关键词" autofocus autocomplete="off">
+        <button type="submit" id="search-submit">搜索</button>
       </form>
     </section>
 
     <section class="results-panel" aria-live="polite" aria-busy="false">
       <div class="results-header">
         <div>
-          <p class="section-label">Results</p>
-          <div id="stats" class="stats">Enter a query to search the index.</div>
+          <p class="section-label">搜索结果</p>
+          <div id="stats" class="stats">输入关键词开始搜索。</div>
         </div>
         <div id="query-pill" class="query-pill hidden"></div>
       </div>
@@ -57,8 +57,8 @@
             <path d="M4 17h7"></path>
           </svg>
         </span>
-        <h2>Ready to search</h2>
-        <p>Results will appear here with cached snapshots when index data is available.</p>
+        <h2>准备就绪</h2>
+        <p>索引数据就绪后，搜索结果和缓存快照将在此显示。</p>
       </div>
 
       <ol id="results" class="result-list"></ol>
@@ -74,17 +74,17 @@
         </svg>
       </button>
       <div class="snapshot-meta">
-        <h2 id="snapshot-title">Cached snapshot</h2>
-        <p id="snapshot-url">Loading snapshot...</p>
+        <h2 id="snapshot-title">缓存快照</h2>
+        <p id="snapshot-url">正在加载快照...</p>
       </div>
     </div>
-    <div id="snapshot-loading" class="snapshot-loading">Loading cached page...</div>
+    <div id="snapshot-loading" class="snapshot-loading">正在加载缓存页面...</div>
     <iframe id="snapshot-frame" class="snapshot-frame" title="Cached snapshot"></iframe>
   </div>
 
   <footer class="site-footer">
     <span>TSE 2.0</span>
-    <span>Modern interface for the original educational search engine.</span>
+    <span>经典教育搜索引擎的现代化界面。</span>
   </footer>
 </div>
 <script src="/app.js"></script>

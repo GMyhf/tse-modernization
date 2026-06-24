@@ -281,7 +281,7 @@ int CSearch::FindUrl(const char *url, char **content)
 		memset(buffer,0,offset2+1);
         size_t result;
 		result = fread(buffer, 1, offset2, fpfile);
-        if (result != offset2) continue;
+        if (result != static_cast<size_t>(offset2)) continue;
 
 		if (content == NULL)
 		{

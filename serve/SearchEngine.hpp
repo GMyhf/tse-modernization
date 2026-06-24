@@ -267,17 +267,21 @@ public:
             }
         }
 
-        // Score by matched grams. Multi-character CJK grams are required for
-        // CJK phrase queries; single-character grams only refine ranking.
+        // TF-IDF scoring.
+        //   IDF = log(1 + N / (1 + df))   (smoothed inverse document frequency)
+        //   Score(d) = sum_{term in query} IDF(term) * hit(d, term)
+        const double N = static_cast<double>(doc_infos_.size());
         std::map<int, double> scores;
         for (const auto& term : qr.terms) {
             auto it = inverted_index_.find(term);
-            if (it != inverted_index_.end()) {
-                const double weight = (!IsAsciiTerm(term) && Utf8CharCount(term) >= 2) ? 3.0 : 1.0;
-                for (int doc_id : it->second) {
-                    if (has_required && candidates.count(doc_id) == 0) continue;
-                    scores[doc_id] += weight;
-                }
+            if (it == inverted_index_.end()) continue;
+
+            double df = static_cast<double>(it->second.size());
+            double idf = std::log(1.0 + N / (1.0 + df));
+
+            for (int doc_id : it->second) {
+                if (has_required && candidates.count(doc_id) == 0) continue;
+                scores[doc_id] += idf;
             }
         }
 
@@ -290,9 +294,13 @@ public:
                   });
 
         std::vector<SearchResult> visible_results;
+        std::unordered_set<std::string> seen_urls;
         for (const auto& item : ranked) {
             SearchResult result = GetResult(item.first, qr.terms);
             if (has_required && !ResultShowsQueryHit(result, required_terms)) continue;
+            // Deduplicate: keep only the highest-scoring result per URL
+            if (!result.url.empty() && seen_urls.count(result.url)) continue;
+            seen_urls.insert(result.url);
             visible_results.push_back(std::move(result));
         }
 
@@ -309,6 +317,35 @@ public:
         qr.time_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
 
         return qr;
+    }
+
+    /**
+     * Suggest terms from the index that start with a given prefix.
+     * Returns up to `limit` terms sorted by document frequency (popularity).
+     */
+    std::vector<std::string> Suggest(const std::string& prefix, int limit = 10) const {
+        std::vector<std::pair<std::string, int>> matches;
+        for (const auto& [term, postings] : inverted_index_) {
+            if (term.size() < 2) continue;
+            // Case-insensitive prefix match.
+            if (term.size() < prefix.size()) continue;
+            bool match = true;
+            for (size_t i = 0; i < prefix.size(); i++) {
+                if (std::tolower(static_cast<unsigned char>(term[i])) !=
+                    std::tolower(static_cast<unsigned char>(prefix[i]))) {
+                    match = false; break;
+                }
+            }
+            if (!match) continue;
+            matches.emplace_back(term, static_cast<int>(postings.size()));
+        }
+        std::sort(matches.begin(), matches.end(),
+                  [](const auto& a, const auto& b) { return a.second > b.second; });
+        if (static_cast<int>(matches.size()) > limit)
+            matches.resize(static_cast<size_t>(limit));
+        std::vector<std::string> result;
+        for (const auto& m : matches) result.push_back(m.first);
+        return result;
     }
 
     /**
@@ -374,7 +411,7 @@ public:
             return RenderSnapshotPage(url, result, false);
         }
 
-        return RenderSnapshotPage(url, "This page is not available in the local raw data files.", true);
+        return RenderSnapshotPage(url, "该页面在本地原始数据文件中不可用。", true);
     }
 
     // Convert HTML to clean plain text (strip tags, scripts, styles)
@@ -425,6 +462,14 @@ public:
                 last_was_space = false;
             }
         }
+        // Strip UTF-8 BOM (U+FEFF = EF BB BF) and other leading noise.
+        if (clean.size() >= 3 &&
+            static_cast<unsigned char>(clean[0]) == 0xEF &&
+            static_cast<unsigned char>(clean[1]) == 0xBB &&
+            static_cast<unsigned char>(clean[2]) == 0xBF) {
+            clean = clean.substr(3);
+        }
+
         // Trim
         size_t s = clean.find_first_not_of(' ');
         if (s == std::string::npos) return "";
@@ -451,7 +496,7 @@ public:
                                           const std::string& body,
                                           bool is_empty) {
         const std::string safe_url = EscapeHtml(url);
-        const std::string status = is_empty ? "Snapshot unavailable" : "Cached snapshot";
+        const std::string status = is_empty ? "快照不可用" : "缓存快照";
         const std::string content = is_empty ? EscapeHtml(body) : body;
 
         return "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='UTF-8'>"
@@ -478,7 +523,7 @@ public:
                "@media(max-width:640px){.wrap{width:calc(100% - 20px);margin:10px auto;padding:18px}"
                "h1{font-size:20px}}"
                "</style></head><body><main class='wrap'>"
-               "<p class='label'>TSE archive</p>"
+               "<p class='label'>TSE 存档</p>"
                "<h1>" + status + "</h1>"
                "<div class='url'>" + safe_url + "</div>"
                "<div class='content" + std::string(is_empty ? " empty" : "") + "'>" + content + "</div>"
@@ -621,6 +666,7 @@ private:
     }
 
     static std::string ExtractHttpBody(const std::string& record) {
+        // Find Tianwang metadata / HTTP response boundary.
         size_t meta_end = record.find("\n\n");
         size_t meta_skip = 2;
         if (meta_end == std::string::npos) {
@@ -630,12 +676,24 @@ private:
         if (meta_end == std::string::npos) return record;
 
         size_t http_start = meta_end + meta_skip;
-        size_t header_end = record.find("\r\n\r\n", http_start);
-        size_t header_skip = 4;
-        if (header_end == std::string::npos) {
-            header_end = record.find("\n\n", http_start);
-            header_skip = 2;
-        }
+
+        // Find HTTP header / body boundary.  Standard is \r\n\r\n but some
+        // servers (e.g. certain Apache configs) emit \r\n\n instead.
+        // Pick the earliest valid separator so we never cut into the body.
+        size_t header_end = std::string::npos;
+        size_t header_skip = 0;
+
+        auto try_sep = [&](const std::string& sep, size_t skip) {
+            size_t pos = record.find(sep, http_start);
+            if (pos != std::string::npos && (header_end == std::string::npos || pos < header_end)) {
+                header_end = pos;
+                header_skip = skip;
+            }
+        };
+        try_sep("\r\n\r\n", 4);
+        try_sep("\r\n\n",   3);
+        try_sep("\n\n",     2);
+
         if (header_end == std::string::npos) return record.substr(http_start);
         return record.substr(header_end + header_skip);
     }
@@ -675,8 +733,8 @@ private:
         }
 
         if (sr.url.empty()) {
-            sr.url = "(document " + std::to_string(doc_id) + ")";
-            sr.title = "(unknown)";
+            sr.url = "（文档 " + std::to_string(doc_id) + "）";
+            sr.title = "（未知）";
             sr.snippet = "";
         }
 
@@ -684,23 +742,78 @@ private:
     }
 
     std::string ExtractTitle(const std::string& html) {
-        // Try <title>...</title>
-        size_t ts = html.find("<title");
-        if (ts == std::string::npos) ts = html.find("<TITLE");
-        if (ts != std::string::npos) {
+        // Try <title>...</title> (case-insensitive)
+        auto find_tag = [](const std::string& s, const std::string& tag) -> size_t {
+            // Brute-force case-insensitive search for the tag
+            for (size_t i = 0; i + tag.size() <= s.size(); i++) {
+                if (s[i] != '<') continue;
+                bool match = true;
+                for (size_t j = 0; j < tag.size() && i + j < s.size(); j++) {
+                    char c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i + j])));
+                    char c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(tag[j])));
+                    if (c1 != c2) { match = false; break; }
+                }
+                if (match) return i;
+            }
+            return std::string::npos;
+        };
+
+        auto strip_title = [](const std::string& html, size_t ts) -> std::string {
             ts = html.find('>', ts);
-            if (ts != std::string::npos) {
-                ts++;
-                size_t te = html.find("</title>", ts);
-                if (te == std::string::npos) te = html.find("</TITLE>", ts);
-                if (te != std::string::npos) {
-                    std::string title = html.substr(ts, te - ts);
-                    // Strip HTML tags and entities
-                    return StripHtml(title);
+            if (ts == std::string::npos) return "";
+
+            ts++;
+            // Find closing tag (case-insensitive)
+            size_t te = std::string::npos;
+            for (size_t i = ts; i + 8 <= html.size(); i++) {
+                if (html[i] != '<') continue;
+                std::string candidate = html.substr(i, 8);
+                for (auto& c : candidate)
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (candidate == "</title>") { te = i; break; }
+                if (candidate.size() > 7 &&
+                    candidate.substr(0, 7) == "</title") { te = i; break; }
+            }
+
+            if (te != std::string::npos) {
+                std::string title = html.substr(ts, te - ts);
+                std::string clean = StripHtml(title);
+                if (!clean.empty()) return clean;
+            }
+            return "";
+        };
+
+        std::string result = strip_title(html, find_tag(html, "<title"));
+        if (!result.empty()) return result;
+
+        // Fallback 1: <h1> heading
+        size_t h1 = html.find("<h1");
+        if (h1 == std::string::npos) h1 = html.find("<H1");
+        if (h1 != std::string::npos) {
+            h1 = html.find('>', h1);
+            if (h1 != std::string::npos) {
+                h1++;
+                size_t h1e = html.find("</h1>", h1);
+                if (h1e == std::string::npos) h1e = html.find("</H1>", h1);
+                if (h1e != std::string::npos) {
+                    std::string h = StripHtml(html.substr(h1, h1e - h1));
+                    if (!h.empty()) return h;
                 }
             }
         }
-        return "(no title)";
+
+        // Fallback 2: first meaningful text (skip scripts, styles, comments)
+        std::string plain = HtmlToPlainText(html);
+        // Take first 80 chars after trimming
+        size_t pos = 0;
+        while (pos < plain.size() && (plain[pos] == ' ' || plain[pos] == '\n' || plain[pos] == '\r' || plain[pos] == '\t'))
+            pos++;
+        if (pos < plain.size()) {
+            size_t end = std::min(pos + 80, plain.size());
+            return plain.substr(pos, end - pos);
+        }
+
+        return "（无标题）";
     }
 
     // Remove HTML tags and entities, return clean text
@@ -735,6 +848,43 @@ private:
 
     std::string GenerateSnippet(const std::string& html, const std::vector<std::string>& terms) {
         std::string clean = HtmlToPlainText(html);
+        if (clean.empty()) return "";
+
+        // Collapse common breadcrumb / navigation separators into spaces.
+        for (auto& c : clean) {
+            if (c == '|') c = ' ';
+        }
+        // Remove » (U+00BB, UTF-8: C2 BB) and › (U+203A, UTF-8: E2 80 BA).
+        for (size_t pos = 0; (pos = clean.find("\xc2\xbb", pos)) != std::string::npos; )
+            clean.replace(pos, 2, " ");
+        for (size_t pos = 0; (pos = clean.find("\xe2\x80\xba", pos)) != std::string::npos; )
+            clean.replace(pos, 3, " ");
+        // Collapse " --> " patterns (breadcrumbs, also HTML-comment-close artefacts).
+        for (size_t pos = 0; (pos = clean.find("-->", pos)) != std::string::npos; )
+            clean.replace(pos, 3, "  ");
+        // Collapse whitespace
+        {
+            std::string tmp; tmp.reserve(clean.size());
+            bool space = false;
+            for (char c : clean) {
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                    if (!space) { tmp += ' '; space = true; }
+                } else {
+                    tmp += c; space = false;
+                }
+            }
+            clean = std::move(tmp);
+        }
+        // Trim leading punctuation/whitespace
+        size_t ls = 0;
+        while (ls < clean.size() &&
+               (clean[ls] == ' ' || clean[ls] == '-' || clean[ls] == '>' ||
+                clean[ls] == '/' || clean[ls] == '.'))
+            ls++;
+        if (ls > 0) clean = clean.substr(ls);
+        // Trim trailing whitespace
+        while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+
         if (clean.empty()) return "";
 
         std::vector<std::string> highlight_terms;

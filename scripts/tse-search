@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# tse-search — CLI search client for the TSE server.
+#
+# Usage: tse-search [--host HOST] [--port PORT] <query>
+#        tse-search --snapshot <url> [--host HOST] [--port PORT]
+#
+# Examples:
+#   tse-search 北京大学
+#   tse-search --port 9999 搜索引擎
+#   tse-search --snapshot http://www.pku.edu.cn/
+set -euo pipefail
+
+HOST="${TSE_HOST:-localhost}"
+PORT="${TSE_PORT:-8888}"
+MAX_RESULTS=10
+MODE="search"
+
+usage() {
+    cat <<'EOF'
+tse-search — CLI search client for TSE (Tiny Search Engine)
+
+Usage:
+  tse-search [options] <query>
+  tse-search --snapshot <url> [options]
+
+Options:
+  --host HOST       Server host (default: localhost, env: TSE_HOST)
+  --port PORT       Server port (default: 8888, env: TSE_PORT)
+  --snapshot URL    Show cached snapshot of a URL
+
+Examples:
+  tse-search 北京大学
+  tse-search --port 9999 搜索引擎
+  tse-search --snapshot http://www.pku.edu.cn/
+EOF
+    exit 0
+}
+
+# ── parse args ──────────────────────────────────────────────────────
+QUERY=""
+SNAPSHOT_URL=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --host)     HOST="$2"; shift 2 ;;
+        --port)     PORT="$2"; shift 2 ;;
+        --snapshot) MODE="snapshot"; SNAPSHOT_URL="$2"; shift 2 ;;
+        --help|-h)  usage ;;
+        -*)         echo "Unknown option: $1"; usage ;;
+        *)          QUERY="$1"; shift ;;
+    esac
+done
+
+BASE="http://${HOST}:${PORT}"
+
+# ── colour helpers ──────────────────────────────────────────────────
+if [[ -t 1 ]]; then
+    BOLD='\033[1m'
+    GREEN='\033[32m'
+    CYAN='\033[36m'
+    YELLOW='\033[33m'
+    GREY='\033[90m'
+    RESET='\033[0m'
+else
+    BOLD='' GREEN='' CYAN='' YELLOW='' GREY='' RESET=''
+fi
+
+strip_tags() { sed 's/<[^>]*>//g'; }
+
+# ── snapshot mode ───────────────────────────────────────────────────
+if [[ "$MODE" == "snapshot" ]]; then
+    if [[ -z "$SNAPSHOT_URL" ]]; then
+        echo "Error: --snapshot requires a URL argument." >&2
+        exit 1
+    fi
+    encoded_url=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$SNAPSHOT_URL'))" 2>/dev/null || \
+                  python3 -c "import urllib; print(urllib.quote('$SNAPSHOT_URL'))" 2>/dev/null)
+    curl -s "${BASE}/api/snapshot?url=${encoded_url}" | strip_tags | less -R
+    exit 0
+fi
+
+# ── search mode ─────────────────────────────────────────────────────
+if [[ -z "$QUERY" ]]; then
+    usage
+fi
+
+encoded_q=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$QUERY'))" 2>/dev/null || \
+            python3 -c "import urllib; print(urllib.quote('$QUERY'))" 2>/dev/null)
+
+# Fetch results (try python3 json, fall back to grep-based parsing).
+RAW=$(curl -s "${BASE}/api/search?q=${encoded_q}&p=1")
+
+if ! command -v python3 &>/dev/null; then
+    # Minimal fallback without python
+    total=$(echo "$RAW" | grep -o '"total":[0-9]*' | head -1 | cut -d: -f2)
+    time_ms=$(echo "$RAW" | grep -o '"time_ms":[0-9.]*' | head -1 | cut -d: -f2)
+    echo -e "${BOLD}${QUERY}${RESET}  ${GREEN}${total:-0} results${RESET}  ${GREY}${time_ms:-0}ms${RESET}"
+    echo "$RAW" | grep -o '"title":"[^"]*"' | head -n "$MAX_RESULTS" | \
+        while IFS= read -r line; do
+            title=$(echo "$line" | sed 's/"title":"//;s/"$//')
+            echo -e "  ${CYAN}•${RESET} $title"
+        done
+    exit 0
+fi
+
+export TSE_QUERY="$QUERY" TSE_LIMIT="$MAX_RESULTS"
+echo "$RAW" | python3 -c "
+import json, sys, os
+
+data = json.load(sys.stdin)
+
+total   = data.get('total', 0)
+time_ms = data.get('time_ms', 0)
+results = data.get('results', [])
+
+query = os.environ.get('TSE_QUERY', '')
+limit = int(os.environ.get('TSE_LIMIT', '10'))
+
+# Header
+print(f'\033[1m{query}\033[0m  \033[32m{total} results\033[0m  \033[90m{time_ms:.1f}ms\033[0m')
+print()
+
+for i, r in enumerate(results[:limit], 1):
+    title   = r.get('title', '（无标题）')
+    url     = r.get('url', '')
+    snippet = r.get('snippet', '')
+    size    = r.get('size', 0)
+
+    snippet_clean = snippet.replace('<mark>', '\033[33m').replace('</mark>', '\033[0m')
+
+    print(f'\033[36m  {i:2}.\033[0m \033[1m{title}\033[0m')
+    print(f'      \033[90m{url}\033[0m')
+    if snippet_clean:
+        print(f'      {snippet_clean[:150]}')
+    if size:
+        kb = size / 1024
+        print(f'      \033[90m{size} B  ({kb:.1f} KB)\033[0m')
+    print()
+"

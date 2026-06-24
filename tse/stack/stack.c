@@ -16,7 +16,7 @@ tse_stack_t *stack_create(unsigned int init_size)
 
 	if (stack)
 	{
-		if (stack->base = (char *)malloc(init_size))
+		if ((stack->base = (char *)malloc(init_size)))
 		{
 			stack->top = stack->base;
 			stack->end = stack->base + init_size;
@@ -44,7 +44,7 @@ int __stack_expand(unsigned int elem_size, tse_stack_t *stack)
 	while (stack->top + elem_size > stack->base + new_size)
 		new_size <<= 1;
 
-	if (new_base = (char *)realloc(stack->base, new_size))
+	if ((new_base = (char *)realloc(stack->base, new_size)))
 	{
 		stack->top = stack->top - stack->base + new_base;
 		stack->base = new_base;

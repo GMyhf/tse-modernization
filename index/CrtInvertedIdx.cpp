@@ -13,7 +13,6 @@ int main(int argc, char* argv[])
 	}
 
 	string strLine,strDocNum,tmp1="";
-	int cnt = 0;
 	while (getline(ifsImgInfo, strLine)) {
 		string::size_type idx;
 		string tmp;
@@ -22,7 +21,8 @@ int main(int argc, char* argv[])
 		idx = strLine.find("\t");
 		tmp = strLine.substr(0,idx);
 
-		if (tmp.size()<2 || tmp.size() > 8) continue;
+		// UTF-8 CJK: 4-char n-gram = up to 12 bytes (was 8 for GB2312)
+		if (tmp.size()<2 || tmp.size() > 12) continue;
 
 		if (tmp1.empty()) tmp1=tmp;
 
@@ -38,7 +38,6 @@ int main(int argc, char* argv[])
 			strDocNum = strDocNum + " " + strLine.substr(idx+1);
 		}
 
-		cnt++;
 		//if (cnt==100) break;
 	}
 	cout << tmp1 << "\t" << strDocNum << endl;

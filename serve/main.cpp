@@ -123,6 +123,25 @@ int main(int argc, char* argv[]) {
         res.body = json.str();
     });
 
+    // Suggest API — prefix-based term suggestions for autocomplete
+    server.AddRoute("/api/suggest", [&](const HttpRequest& req, HttpResponse& res) {
+        std::string q;
+        auto it = req.params.find("q");
+        if (it != req.params.end()) q = it->second;
+
+        auto suggestions = engine.Suggest(q, 8);
+
+        std::ostringstream json;
+        json << "{\"q\":\"" << EscapeJson(q) << "\",\"suggestions\":[";
+        for (size_t i = 0; i < suggestions.size(); i++) {
+            if (i > 0) json << ",";
+            json << "\"" << EscapeJson(suggestions[i]) << "\"";
+        }
+        json << "]}";
+        res.content_type = "application/json; charset=utf-8";
+        res.body = json.str();
+    });
+
     // Snapshot API
     server.AddRoute("/api/snapshot", [&](const HttpRequest& req, HttpResponse& res) {
         std::string url, word;

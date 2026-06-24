@@ -18,8 +18,18 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <csignal>
 
 namespace tse {
+
+// ── graceful-shutdown machinery ────────────────────────────────────
+namespace {
+    volatile sig_atomic_t g_shutdown = 0;
+    volatile sig_atomic_t g_requests = 0;
+
+    void SignalHandler(int) { g_shutdown = 1; }
+}
 
 struct HttpRequest {
     std::string method;
@@ -87,23 +97,54 @@ public:
             return;
         }
 
-        if (listen(sock, 10) < 0) {
+        if (listen(sock, SOMAXCONN) < 0) {
             std::cerr << "Failed to listen\n";
             close(sock);
             return;
         }
 
-        std::cout << "\n  TSE Server listening on http://localhost:" << port_ << "/\n\n";
+        // Register signal handlers for graceful shutdown.
+        struct sigaction sa{};
+        sa.sa_handler = SignalHandler;
+        sa.sa_flags = SA_RESTART;
+        sigaction(SIGTERM, &sa, nullptr);
+        sigaction(SIGINT,  &sa, nullptr);
+        signal(SIGCHLD, SIG_IGN);  // auto-reap children (portable)
 
-        while (true) {
+        std::cout << "\n  TSE Server listening on http://localhost:" << port_ << "/\n"
+                  << "  Press Ctrl+C to stop.\n\n";
+
+        long long req_count = 0;
+
+        while (!g_shutdown) {
             struct sockaddr_in client_addr{};
             socklen_t client_len = sizeof(client_addr);
             int client = accept(sock, (struct sockaddr*)&client_addr, &client_len);
-            if (client < 0) continue;
+            if (client < 0) {
+                if (g_shutdown) break;
+                continue;
+            }
 
-            HandleClient(client);
+            // Fork a child to handle the request — simple per-request concurrency.
+            pid_t pid = fork();
+            if (pid == 0) {
+                // Child: serve this request then exit.
+                close(sock);
+                HandleClient(client);
+                close(client);
+                _exit(0);
+            }
+
+            // Parent: close client fd and continue accepting.
             close(client);
+            req_count++;
+
+            // Reap any zombies (belt-and-suspenders alongside SIGCHLD).
+            while (waitpid(-1, nullptr, WNOHANG) > 0) {}
         }
+
+        std::cout << "\n  Shutting down gracefully...\n"
+                  << "  Requests served: " << req_count << "\n";
 
         close(sock);
     }
