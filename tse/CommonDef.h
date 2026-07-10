@@ -14,7 +14,7 @@ constexpr int PORT_NUMBER = 80;
 #define VERSION             "1.0"
 constexpr int DEFAULT_TIMEOUT = 30;
 constexpr int REQUEST_BUF_SIZE = 1024;
-constexpr int HEADER_BUF_SIZE = 1024;
+constexpr int HEADER_BUF_SIZE = 16 * 1024;
 constexpr int DEFAULT_PAGE_BUF_SIZE = 1024 * 200;
 constexpr int MAX_PAGE_BUF_SIZE = 5 * 1024 * 1024;
 

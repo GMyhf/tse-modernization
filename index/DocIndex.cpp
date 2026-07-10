@@ -14,6 +14,8 @@ using namespace std;
 
 namespace {
 
+constexpr int MAX_RECORD_PAYLOAD_BYTES = 16 * 1024 * 1024;
+
 vector<string> DiscoverRawFiles(int argc, char* argv[]) {
     vector<string> files;
     for (int i = 1; i < argc; i++) {
@@ -94,20 +96,68 @@ int main(int argc, char* argv[])
                     continue;
                 }
 
-                while (getline(ifs, strLine)) {
+                int payload_length = -1;
+                bool found_next_record = false;
+                streampos next_record_pos;
+                while (true) {
+                    const streampos line_pos = ifs.tellg();
+                    if (!getline(ifs, strLine)) break;
+                    if (!strncmp(strLine.c_str(), "version: 1.0", 12)) {
+                        found_next_record = true;
+                        next_record_pos = line_pos;
+                        break;
+                    }
                     if (!strncmp(strLine.c_str(), "length: ", 8)) {
-                        sscanf(strLine.substr(8).c_str(), "%d", &(iDocument.m_nLength));
+                        if (sscanf(strLine.substr(8).c_str(), "%d", &payload_length) != 1) {
+                            payload_length = -1;
+                        }
                         break;
                     }
                 }
 
-                getline(ifs, strLine);
+                if (found_next_record) {
+                    cerr << "Skipping record without a valid length in " << raw_file
+                         << " at offset " << nOffset << "\n";
+                    ifs.clear();
+                    ifs.seekg(next_record_pos);
+                    nOffset = static_cast<long>(next_record_pos);
+                    continue;
+                }
+
+                if (payload_length < 0 || payload_length > MAX_RECORD_PAYLOAD_BYTES) {
+                    cerr << "Invalid record length in " << raw_file
+                         << " at offset " << nOffset << "\n";
+                    return -1;
+                }
+                if (!getline(ifs, strLine)) break;
+
+                const streampos payload_pos = ifs.tellg();
+                ifs.seekg(0, ios::end);
+                const streampos file_end = ifs.tellg();
+                ifs.seekg(payload_pos);
+                if (payload_pos == streampos(-1) || file_end == streampos(-1) ||
+                    file_end < payload_pos ||
+                    file_end - payload_pos < static_cast<streamoff>(payload_length)) {
+                    cerr << "Truncated record in " << raw_file << " at offset " << nOffset << "\n";
+                    return -1;
+                }
 
                 iDocument.m_nDocId = cnt;
                 iDocument.m_nPos = nOffset;
-                vector<char> content(iDocument.m_nLength + 1, 0);
-                ifs.read(content.data(), iDocument.m_nLength);
-                iMD5.GenerateMD5((unsigned char*)content.data(), iDocument.m_nLength);
+                vector<char> content(static_cast<size_t>(payload_length) + 1, 0);
+                ifs.read(content.data(), payload_length);
+                if (ifs.gcount() != static_cast<streamsize>(payload_length)) {
+                    cerr << "Truncated record in " << raw_file << " at offset " << nOffset << "\n";
+                    return -1;
+                }
+
+                // The Tianwang length field covers only the HTTP payload, while
+                // Doc.idx offsets point to the beginning of the metadata record.
+                // Store the full span so consumers do not truncate the page tail.
+                const long record_end = static_cast<long>(ifs.tellg());
+                iDocument.m_nLength = record_end - nOffset;
+
+                iMD5.GenerateMD5((unsigned char*)content.data(), payload_length);
                 iDocument.m_sChecksum = iMD5.ToString();
 
                 ofsUrl << iUrl.m_sChecksum;

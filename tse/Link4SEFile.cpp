@@ -2,6 +2,7 @@
 
 extern map<string,string> mapCacheHostLookup;
 extern vector<string> vsParsedLinks;
+extern pthread_mutex_t mutexCacheHost;
 
 CLink4SEFile::CLink4SEFile()
 {
@@ -32,7 +33,9 @@ bool CLink4SEFile::Write(void * arg)
 
 	memset(strDownloadTime, 0, 128);
 	time(&tDate);
-	strftime(strDownloadTime, 128, "%a, %d %b %Y %H:%M:%S GMT", gmtime(&tDate));
+	struct tm utcTime;
+	gmtime_r(&tDate, &utcTime);
+	strftime(strDownloadTime, 128, "%a, %d %b %Y %H:%M:%S GMT", &utcTime);
 
 	string links;
 	vector<string>::iterator it;
@@ -42,19 +45,21 @@ bool CLink4SEFile::Write(void * arg)
 	}
 
 	m_ofsFile << "version: 1.0\n";
-	if( iPage->m_sLocation.length() == 0 ){
-		m_ofsFile << "url: " << iUrl->m_sUrl;
-	} else {
-		m_ofsFile << "url: " << iPage->m_sLocation;
+	m_ofsFile << "url: " << iPage->m_sUrl;
+	if (iPage->m_sUrl != iUrl->m_sUrl) {
 		m_ofsFile << "\norigin: " << iUrl->m_sUrl;
 	}
 
 	m_ofsFile << "\ndate: " << strDownloadTime;
-	if( mapCacheHostLookup.find(iUrl->m_sHost) == mapCacheHostLookup.end() ){
-		m_ofsFile << "\nip: " << iUrl->m_sHost;
-	} else {
-		m_ofsFile << "\nip: " << ( *(mapCacheHostLookup.find(iUrl->m_sHost)) ).second;
-	}
+	CUrl effectiveUrl;
+	const string effectiveHost = effectiveUrl.ParseUrlEx(iPage->m_sUrl)
+		? effectiveUrl.m_sHost : iUrl->m_sHost;
+	string cachedIp;
+	pthread_mutex_lock(&mutexCacheHost);
+	map<string,string>::const_iterator cached = mapCacheHostLookup.find(effectiveHost);
+	if (cached != mapCacheHostLookup.end()) cachedIp = cached->second;
+	pthread_mutex_unlock(&mutexCacheHost);
+	m_ofsFile << "\nip: " << (cachedIp.empty() ? effectiveHost : cachedIp);
 
 	m_ofsFile << "\noutdegree: " << vsParsedLinks.size();
 	m_ofsFile << "\nlength: " << links.size() + iPage->m_nLenHeader + 1 

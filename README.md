@@ -9,7 +9,7 @@ TSE implements a complete search engine pipeline: **crawl → index → serve**.
 ```bash
 # Build
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(sysctl -n hw.logicalcpu)
+cmake --build build --parallel
 
 # Start the web server
 ./build/tse-serve --web web --port 8888
@@ -19,17 +19,17 @@ Open **http://localhost:8888/** in your browser.
 
 ## How It Works
 
-### 1. Crawling — `./tse -c seeds.txt`
+### 1. Crawling — `./build/tse -c seeds.txt`
 
 The crawler downloads web pages, extracts hyperlinks, and saves them in Tianwang format.
 
 - Multi-threaded (10 workers by default)
-- HTTP/1.0 with keep-alive
+- HTTP/1.1 with bounded keep-alive, TLS, and chunked-response support
 - MD5-based URL and page deduplication
 - IP block filtering
 
 ```
-./tse -c seeds.txt
+./build/tse -c seeds.txt
 # Output: Tianwang.raw.<tid>, Link4SE.raw.<tid>, visited.all, ...
 ```
 
@@ -39,36 +39,36 @@ Build a searchable index from crawled pages:
 
 ```bash
 # Step 1: Create document index
-./tse-docindex
+./build/tse-docindex
 # Output: Doc.idx, Url.idx, DocId2Url.idx
 
 # Step 2: Sort and deduplicate URLs
 sort Url.idx | uniq > Url.idx.sort_uniq
 
 # Step 3: Segment documents (Chinese word segmentation)
-./tse-docsegment Tianwang.raw.*
+./build/tse-docsegment Tianwang.raw.*
 # Output: Tianwang.raw.*.seg
 
 # Step 4: Create forward index (term → docID)
-LANG=en ./tse-fidx Tianwang.raw.*.seg > moon.fidx
+LANG=en ./build/tse-fidx Tianwang.raw.*.seg > moon.fidx
 
 # Step 5: Sort forward index
 sort moon.fidx > moon.fidx.sort
 
 # Step 6: Create inverted index (term → docID list)
-./tse-iidx moon.fidx.sort > sun.iidx
+./build/tse-iidx moon.fidx.sort > sun.iidx
 ```
 
 `tse-docindex` scans `Tianwang.raw.*` in the current directory when no files are
 passed explicitly. The indexing tools support the multiple raw files produced by
 the crawler's worker threads.
 
-### 3. Serving — `./tse-serve`
+### 3. Serving — `./build/tse-serve`
 
 An embedded HTTP server loads the index and provides a modern web search interface.
 
 ```
-./build/tse-serve --data ./Data --web web --port 8888
+./build/tse-serve --data . --web web --port 8888
 ```
 
 If you build and crawl from `build/`, the generated index files live there:
@@ -85,9 +85,13 @@ Run the smoke checks after changing build files, server code, or the web UI:
 ./scripts/smoke.sh
 ```
 
-The smoke script configures CMake, builds the binaries, verifies `tse-serve --help`,
-and checks that the static web assets are present. The repository does not currently
-include a unit-test suite.
+The smoke script configures CMake, builds the binaries, runs the unit-test suite,
+verifies `tse-serve --help`, and checks that the static web assets are present.
+To run the tests directly after building:
+
+```bash
+ctest --test-dir build --output-on-failure
+```
 
 ## Project Structure
 
@@ -98,7 +102,7 @@ TSE/
 ├── tse/                    # Crawling module (modernized)
 │   ├── Main.cpp            # Entry point
 │   ├── Crawl.cpp/h         # Crawler orchestrator
-│   ├── Http.cpp/h          # HTTP/1.0 client
+│   ├── Http.cpp/h          # Bounded HTTP/1.1 and TLS client
 │   ├── Page.cpp/h          # HTML parsing
 │   ├── Url.cpp/h           # URL parsing & DNS
 │   ├── Md5.cpp/h           # MD5 hashing
@@ -138,9 +142,11 @@ The embedded server serves the modern UI from `web/`.
 
 ## Requirements
 
-- macOS 14+ with Xcode Command Line Tools
+- macOS 14+ with Xcode Command Line Tools, or a modern Linux toolchain
 - CMake 3.20+
-- flex (included with macOS)
+- flex
+- OpenSSL and zlib development libraries
+- POSIX threads (provided by macOS and Linux)
 
 ## Original Project
 

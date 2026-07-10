@@ -1,295 +1,223 @@
-/**
- * Unit tests for TSE SearchEngine core functions.
- *
- * Build: cmake --build build --target tse-tests
- * Run:   ./build/tse-tests
- */
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
-#include <cassert>
 #include <string>
 #include <vector>
 
-// Bring in the functions under test.  SearchEngine.hpp is header-only;
-// we only include what we need to avoid pulling in filesystem / networking.
-namespace tse {
+#include "SearchEngine.hpp"
 
-// === copied declarations (must match SearchEngine.hpp exactly) ===
+namespace fs = std::filesystem;
 
-inline int Utf8CharLen(unsigned char byte) {
-    if (byte < 0x80) return 1;
-    if (byte < 0xC0) return 1;
-    if (byte < 0xE0) return 2;
-    if (byte < 0xF0) return 3;
-    if (byte < 0xF8) return 4;
-    return 1;
-}
+namespace {
 
-inline bool IsAsciiTerm(const std::string& value) {
-    for (unsigned char c : value) {
-        if (c >= 0x80) return false;
+int passed = 0;
+int failed = 0;
+
+void Check(const std::string& name, bool condition) {
+    std::cout << "  " << name << "... ";
+    if (condition) {
+        std::cout << "PASS\n";
+        passed++;
+    } else {
+        std::cout << "FAIL\n";
+        failed++;
     }
-    return true;
 }
 
-inline size_t Utf8CharCount(const std::string& value) {
-    size_t count = 0;
-    for (size_t i = 0; i < value.size();) {
-        int len = Utf8CharLen(static_cast<unsigned char>(value[i]));
-        if (len < 1 || i + static_cast<size_t>(len) > value.size()) len = 1;
-        i += static_cast<size_t>(len);
-        count++;
-    }
-    return count;
-}
-
-// Query segmenter (simplified from SearchEngine.hpp)
-class Segmenter {
+class SearchFixture {
 public:
-    std::vector<std::string> Segment(const std::string& text) {
-        std::vector<std::string> result;
-        std::vector<std::string> cjk_chars;
-        std::string ascii;
+    SearchFixture() {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        dir_ = fs::temp_directory_path() / ("tse-search-tests-" + std::to_string(stamp));
+        fs::create_directories(dir_);
+        WriteIndex();
+    }
 
-        auto flush_ascii = [&]() {
-            if (!ascii.empty()) {
-                for (auto& ch : ascii) ch = static_cast<char>(std::tolower((unsigned char)ch));
-                result.push_back(ascii);
-                ascii.clear();
-            }
-        };
+    ~SearchFixture() {
+        std::error_code error;
+        fs::remove_all(dir_, error);
+    }
 
-        auto flush_cjk = [&]() {
-            constexpr size_t max_ngram = 4;
-            for (size_t i = 0; i < cjk_chars.size(); i++) {
-                std::string term;
-                for (size_t n = 1; n <= max_ngram && i + n <= cjk_chars.size(); n++) {
-                    term += cjk_chars[i + n - 1];
-                    result.push_back(term);
-                }
-            }
-            cjk_chars.clear();
-        };
+    const fs::path& Path() const { return dir_; }
 
-        for (size_t pos = 0; pos < text.size();) {
-            unsigned char c = static_cast<unsigned char>(text[pos]);
-            if (c < 0x80) {
-                flush_cjk();
-                if (std::isalnum(c) || c == '_' || c == '-') {
-                    ascii += static_cast<char>(c);
-                } else {
-                    flush_ascii();
-                }
-                pos++;
-            } else {
-                flush_ascii();
-                int clen = Utf8CharLen(c);
-                if (clen < 1 || pos + static_cast<size_t>(clen) > text.size()) clen = 1;
-                cjk_chars.push_back(text.substr(pos, static_cast<size_t>(clen)));
-                pos += static_cast<size_t>(clen);
+private:
+    fs::path dir_;
+
+    static std::string Record(const std::string& url, const std::string& title,
+                              const std::string& text) {
+        const std::string html = "<html><head><title>" + title +
+            "</title></head><body><p>" + text + "</p></body></html>";
+        return "version: 1.0\nurl: " + url +
+            "\ndate: now\nip: 127.0.0.1\nlength: " + std::to_string(html.size()) +
+            "\n\nHTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n" + html;
+    }
+
+    void WriteIndex() {
+        std::vector<std::string> urls;
+        std::vector<std::string> records;
+        for (int id = 0; id <= 10; id++) {
+            std::string url = "http://example.test/doc/" + std::to_string(id);
+            std::string title = "Document " + std::to_string(id);
+            std::string text = "ordinary fixture content";
+
+            if (id == 0) text = "alpha alpha primary result";
+            if (id == 1) {
+                url = "http://example.test/shared";
+                text = "alpha beta shared result";
             }
+            if (id == 2) {
+                url = "http://example.test/shared";
+                text = "beta 北京 duplicate URL";
+            }
+            if (id == 10) {
+                title = "北京大学";
+                text = "北京大学 search fixture sentinel";
+            }
+
+            urls.push_back(url);
+            records.push_back(Record(url, title, text));
         }
 
-        flush_ascii();
-        flush_cjk();
-        return result;
+        std::ofstream raw(dir_ / "Tianwang.raw.0", std::ios::binary);
+        std::ofstream duplicate_raw(dir_ / "Tianwang.raw.1", std::ios::binary);
+        std::ofstream docs(dir_ / "Doc.idx");
+        std::ofstream doc_urls(dir_ / "DocId2Url.idx");
+        long offset = 0;
+        for (size_t id = 0; id < records.size(); id++) {
+            if (id == 2) {
+                duplicate_raw << records[id];
+                docs << id << "\t0\t" << records[id].size()
+                     << "\tchecksum\tTianwang.raw.1\n";
+            } else {
+                raw << records[id];
+                docs << id << '\t' << offset << '\t' << records[id].size()
+                     << "\tchecksum\tTianwang.raw.0\n";
+                offset += static_cast<long>(records[id].size());
+            }
+            doc_urls << id << '\t' << urls[id] << '\n';
+        }
+
+        // Duplicate doc ids encode term frequency. Numeric ordering is
+        // deliberately mixed to exercise load-time posting normalization.
+        std::ofstream inverted(dir_ / "sun.iidx");
+        inverted << "alpha\t0 0 1\n";
+        inverted << "beta\t1 2\n";
+        inverted << "北京\t10 2\n";
+        inverted << "大学\t10\n";
     }
 };
 
-static std::string StripHtml(const std::string& input) {
-    std::string result;
-    bool in_tag = false;
-    for (size_t i = 0; i < input.size(); i++) {
-        if (input[i] == '<') { in_tag = true; continue; }
-        if (in_tag) { if (input[i] == '>') in_tag = false; continue; }
-        if (input[i] == '&') {
-            if (input.compare(i, 5, "&amp;") == 0) { result += '&'; i += 4; continue; }
-            if (input.compare(i, 4, "&lt;") == 0)  { result += '<'; i += 3; continue; }
-            if (input.compare(i, 4, "&gt;") == 0)  { result += '>'; i += 3; continue; }
-            if (input.compare(i, 6, "&quot;") == 0) { result += '"'; i += 5; continue; }
-            if (input.compare(i, 6, "&nbsp;") == 0) { result += ' '; i += 5; continue; }
-        }
-        result += input[i];
-    }
-    size_t s = result.find_first_not_of(" \t\r\n");
-    if (s == std::string::npos) return "";
-    size_t e = result.find_last_not_of(" \t\r\n");
-    return result.substr(s, e - s + 1);
+void TestUtf8Helpers() {
+    Check("ASCII byte length", tse::Utf8CharLen('a') == 1);
+    Check("CJK lead byte length", tse::Utf8CharLen(0xe5) == 3);
+    Check("UTF-8 continuation byte handling", tse::Utf8CharLen(0x80) == 1);
+    Check("ASCII term detection", tse::IsAsciiTerm("hello"));
+    Check("CJK term detection", !tse::IsAsciiTerm("搜索"));
+    Check("UTF-8 character count", tse::Utf8CharCount("TSE引擎") == 5);
 }
 
-static std::string EscapeHtml(const std::string& value) {
-    std::string escaped;
-    escaped.reserve(value.size());
-    for (char c : value) {
-        switch (c) {
-            case '&': escaped += "&amp;"; break;
-            case '<': escaped += "&lt;"; break;
-            case '>': escaped += "&gt;"; break;
-            case '"': escaped += "&quot;"; break;
-            case '\'': escaped += "&#39;"; break;
-            default: escaped += c;
-        }
-    }
-    return escaped;
+void TestSegmenter() {
+    tse::Dictionary dictionary;
+    tse::Segmenter segmenter(dictionary);
+
+    const auto ascii = segmenter.Segment("Hello WORLD");
+    Check("ASCII tokenization", ascii == std::vector<std::string>({"hello", "world"}));
+
+    const auto cjk = segmenter.Segment("搜索引擎");
+    Check("CJK n-gram count", cjk.size() == 10);
+    Check("CJK bigram", std::find(cjk.begin(), cjk.end(), "搜索") != cjk.end());
+    Check("CJK four-gram", std::find(cjk.begin(), cjk.end(), "搜索引擎") != cjk.end());
+
+    const auto mixed = segmenter.Segment("TSE搜索");
+    Check("Mixed tokenization", !mixed.empty() && mixed.front() == "tse");
 }
 
-} // namespace tse
-
-// ── Test runner ─────────────────────────────────────────────────────
-static int passed = 0, failed = 0;
-
-#define TEST(name) \
-    do { std::cout << "  " << name << "... "; } while(0)
-
-#define CHECK(cond) \
-    do { \
-        if (!(cond)) { \
-            std::cout << "FAIL (" << __LINE__ << ")\n"; \
-            failed++; \
-        } else { \
-            std::cout << "PASS\n"; \
-            passed++; \
-        } \
-    } while(0)
-
-// ── Tests ───────────────────────────────────────────────────────────
-
-static void test_utf8_char_len() {
-    using namespace tse;
-    TEST("ASCII char length");
-    CHECK(Utf8CharLen('a') == 1);
-    CHECK(Utf8CharLen('Z') == 1);
-    CHECK(Utf8CharLen('0') == 1);
-
-    // CJK characters are 3 bytes in UTF-8
-    // 北 = E5 8C 97, 大 = E5 A4 A7
-    unsigned char cjk = 0xE5;  // lead byte of 3-byte sequence
-    TEST("CJK lead byte (3-byte)");
-    CHECK(Utf8CharLen(cjk) == 3);
-
-    TEST("Continuation byte");
-    CHECK(Utf8CharLen(0x80) == 1);
-    CHECK(Utf8CharLen(0xBF) == 1);
+void TestHtmlHelpers() {
+    const std::string plain = tse::SearchEngine::HtmlToPlainText(
+        "<style>hidden</style><script>bad()</script><p>A&amp;B&nbsp; C</p>");
+    Check("HTML strips script and style", plain == "A&B C");
+    Check("HTML escaping",
+          tse::SearchEngine::EscapeHtml("<script>'x' & y</script>") ==
+              "&lt;script&gt;&#39;x&#39; &amp; y&lt;/script&gt;");
+    Check("Highlighting is case-insensitive, longest-first, and escaped",
+          tse::SearchEngine::HighlightTerms("Alpha & alphabet", {"alp", "alpha"}) ==
+              "<mark>Alpha</mark> &amp; <mark>alpha</mark>bet");
 }
 
-static void test_is_ascii_term() {
-    using namespace tse;
-    TEST("ASCII word");
-    CHECK(IsAsciiTerm("hello") == true);
-    CHECK(IsAsciiTerm("HTTP") == true);
-    TEST("Non-ASCII (CJK)");
-    CHECK(IsAsciiTerm("搜索") == false);
-    CHECK(IsAsciiTerm("北大") == false);
-    TEST("Mixed");
-    CHECK(IsAsciiTerm("hello搜索") == false);
+void TestSearchIntegration() {
+    SearchFixture fixture;
+    tse::SearchEngine engine;
+    Check("Load real index fixture", engine.Load(fixture.Path().string()));
+
+    auto alpha_page_1 = engine.Search("alpha", 1, 1);
+    Check("TF ranking total", alpha_page_1.total == 2);
+    Check("TF ranking prefers repeated term",
+          alpha_page_1.results.size() == 1 &&
+          alpha_page_1.results.front().url == "http://example.test/doc/0");
+
+    auto alpha_page_2 = engine.Search("alpha", 2, 1);
+    Check("Pagination materializes requested page only",
+          alpha_page_2.results.size() == 1 &&
+          alpha_page_2.results.front().url == "http://example.test/shared");
+
+    auto deduplicated = engine.Search("beta");
+    Check("Duplicate URLs are collapsed",
+          deduplicated.total == 1 && deduplicated.results.size() == 1);
+
+    auto phrase = engine.Search("北京大学");
+    Check("Numeric posting intersection",
+          phrase.total == 1 && phrase.results.size() == 1 &&
+          phrase.results.front().url == "http://example.test/doc/10");
+
+    const std::string snapshot = engine.GetSnapshot("http://example.test/shared", "beta");
+    Check("Snapshot URL lookup", snapshot.find("<mark>beta</mark>") != std::string::npos);
+    const std::string ranked_snapshot = engine.GetSnapshot("http://example.test/shared", "北京");
+    Check("Duplicate URL snapshot follows query ranking",
+          ranked_snapshot.find("<mark>北京</mark>") != std::string::npos);
+    const std::string longest_snapshot = engine.GetSnapshot(
+        "http://example.test/doc/10", "北京大学");
+    Check("Snapshot highlighting prefers longest term",
+          longest_snapshot.find("<mark>北京大学</mark>") != std::string::npos);
+
+    fs::remove(fixture.Path() / "Tianwang.raw.1");
+    const std::string fallback_snapshot = engine.GetSnapshot(
+        "http://example.test/shared", "北京");
+    Check("Snapshot falls back to readable duplicate",
+          fallback_snapshot.find("alpha beta shared result") != std::string::npos &&
+          fallback_snapshot.find("快照不可用") == std::string::npos);
+
+    const std::string missing_snapshot = engine.GetSnapshot("http://example.test/missing", "alpha");
+    Check("Unknown snapshot uses URL-index miss",
+          missing_snapshot.find("快照不可用") != std::string::npos);
+
+    Check("Reload clears and rebuilds indexes", engine.Load(fixture.Path().string()));
+    Check("Reload does not duplicate results", engine.Search("alpha").total == 2);
+
+    fs::remove(fixture.Path() / "Tianwang.raw.0");
+    auto unavailable_content = engine.Search("alpha", 1, 1);
+    Check("URL index survives unavailable raw content",
+          unavailable_content.results.size() == 1 &&
+          unavailable_content.results.front().url == "http://example.test/doc/0" &&
+          unavailable_content.results.front().size == 0);
+
+    tse::SearchEngine missing;
+    Check("Missing index reports not ready",
+          !missing.Load((fixture.Path() / "missing").string()));
 }
 
-static void test_utf8_char_count() {
-    using namespace tse;
-    TEST("ASCII only");
-    CHECK(Utf8CharCount("hello") == 5);
-    TEST("CJK only (each char = 3 bytes)");
-    CHECK(Utf8CharCount("北京大学") == 4);  // 12 bytes, 4 chars
-    TEST("Mixed");
-    CHECK(Utf8CharCount("TSE引擎") == 5);  // 3 + 2
-}
+} // namespace
 
-static void test_segmenter_cjk() {
-    using namespace tse;
-    Segmenter seg;
-
-    // 搜索引擎 → 搜 搜索 搜索引擎 搜索引擎 索 索引 索引 引 引擎 擎
-    TEST("CJK 4-char n-grams");
-    auto terms = seg.Segment("搜索引擎");
-    // Should contain: 搜 搜索 搜索引擎 索 索引 引 引擎 擎
-    bool has_bigram = false, has_quadgram = false;
-    for (const auto& t : terms) {
-        if (t == "搜索") has_bigram = true;
-        if (t == "搜索引擎") has_quadgram = true;
-    }
-    CHECK(has_bigram);
-    CHECK(has_quadgram);
-    // Total terms for 4 CJK chars: 4 + 3 + 2 + 1 = 10 n-grams
-    CHECK(terms.size() == 10);
-}
-
-static void test_segmenter_ascii() {
-    using namespace tse;
-    Segmenter seg;
-
-    TEST("ASCII word tokenization");
-    auto terms = seg.Segment("hello world");
-    // Should contain: "hello" and "world"
-    CHECK(terms.size() == 2);
-    CHECK(terms[0] == "hello");
-    CHECK(terms[1] == "world");
-}
-
-static void test_segmenter_mixed() {
-    using namespace tse;
-    Segmenter seg;
-
-    TEST("Mixed CJK + ASCII");
-    auto terms = seg.Segment("TSE搜索引擎");
-    // Should contain: "tse" + all CJK n-grams of "搜索引擎"
-    CHECK(terms[0] == "tse");
-    // Verify CJK n-grams are present
-    bool has_search = false;
-    for (const auto& t : terms) {
-        if (t == "搜索") has_search = true;
-    }
-    CHECK(has_search);
-}
-
-static void test_strip_html() {
-    using namespace tse;
-
-    TEST("Strip simple tags");
-    std::string r = StripHtml("<title>Hello</title>");
-    CHECK(r == "Hello");
-
-    TEST("Strip HTML entities");
-    r = StripHtml("A&amp;B &lt;C&gt;");
-    CHECK(r == "A&B <C>");
-
-    TEST("Strip &nbsp;");
-    r = StripHtml("word&nbsp;word");
-    CHECK(r == "word word");
-
-    TEST("Nested tags");
-    r = StripHtml("<div><p>text</p></div>");
-    CHECK(r == "text");
-}
-
-static void test_escape_html() {
-    using namespace tse;
-
-    TEST("Escape special chars");
-    std::string r = EscapeHtml("<script>");
-    CHECK(r == "&lt;script&gt;");
-
-    TEST("No double-escaping");
-    r = EscapeHtml("normal text");
-    CHECK(r == "normal text");
-
-    TEST("Escape ampersand");
-    r = EscapeHtml("A & B");
-    CHECK(r == "A &amp; B");
-}
-
-// ── Main ────────────────────────────────────────────────────────────
 int main() {
-    std::cout << "\n=== TSE Unit Tests ===\n\n";
+    std::cout << "\n=== TSE Search Engine Tests ===\n\n";
 
-    test_utf8_char_len();
-    test_is_ascii_term();
-    test_utf8_char_count();
-    test_segmenter_cjk();
-    test_segmenter_ascii();
-    test_segmenter_mixed();
-    test_strip_html();
-    test_escape_html();
+    TestUtf8Helpers();
+    TestSegmenter();
+    TestHtmlHelpers();
+    TestSearchIntegration();
 
     std::cout << "\n=== Results: " << passed << " passed, "
               << failed << " failed ===\n\n";
-    return failed > 0 ? 1 : 0;
+    return failed == 0 ? 0 : 1;
 }

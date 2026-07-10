@@ -1,7 +1,11 @@
 const RESULTS_PER_PAGE = 20;
+const MAX_QUERY_LENGTH = 200;
 
 let currentQuery = '';
 let currentPage = 1;
+let activeSearchController = null;
+let searchRequestId = 0;
+let snapshotTrigger = null;
 let els = {};
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -20,18 +24,20 @@ document.addEventListener('DOMContentLoaded', () => {
     snapshotClose: document.getElementById('snapshot-close'),
     snapshotUrl: document.getElementById('snapshot-url'),
     snapshotLoading: document.getElementById('snapshot-loading'),
+    background: document.querySelectorAll('.topbar, main, .site-footer'),
   };
 
   els.input.focus();
 
   els.form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const query = els.input.value.trim();
+    const query = normalizeQuery(els.input.value);
     if (!query) return;
 
+    els.input.value = query;
     currentQuery = query;
     currentPage = 1;
-    updateUrl(query);
+    updateUrl(query, 1);
     await doSearch(query, 1);
   });
 
@@ -44,6 +50,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!page || page === currentPage) return;
 
     currentPage = page;
+    updateUrl(currentQuery, page);
     doSearch(currentQuery, page);
     els.resultsPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
@@ -53,61 +60,109 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!link) return;
 
     event.preventDefault();
-    openSnapshot(link.dataset.url);
+    openSnapshot(link.dataset.url, link);
   });
 
   els.snapshotClose.addEventListener('click', closeSnapshot);
   els.snapshotFrame.addEventListener('load', () => {
     els.snapshotLoading.classList.add('hidden');
+    try {
+      els.snapshotFrame.contentDocument.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          closeSnapshot();
+        }
+      });
+    } catch {
+      // The snapshot endpoint is same-origin; ignore access failures defensively.
+    }
   });
 
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !els.overlay.classList.contains('hidden')) {
+      event.preventDefault();
       closeSnapshot();
     }
   });
 
   window.addEventListener('popstate', () => {
-    const query = new URLSearchParams(window.location.search).get('q') || '';
+    const { query, page } = getUrlSearchState();
     els.input.value = query;
     currentQuery = query;
-    currentPage = 1;
-    if (query) doSearch(query, 1);
+    currentPage = page;
+    if (query) doSearch(query, page);
     else resetSearch();
   });
 
-  const initialQuery = new URLSearchParams(window.location.search).get('q');
+  const { query: initialQuery, page: initialPage } = getUrlSearchState();
   if (initialQuery) {
     els.input.value = initialQuery;
     currentQuery = initialQuery;
-    doSearch(initialQuery, 1);
+    currentPage = initialPage;
+    doSearch(initialQuery, initialPage);
   }
 });
 
 async function doSearch(query, page) {
+  if (activeSearchController) activeSearchController.abort();
+
+  const controller = new AbortController();
+  const requestId = ++searchRequestId;
+  activeSearchController = controller;
   setLoading(query);
 
   try {
-    const response = await fetch(`/api/search?q=${encodeURIComponent(query)}&p=${page}`);
+    const response = await fetch(`/api/search?q=${encodeURIComponent(query)}&p=${page}`, {
+      signal: controller.signal,
+    });
+    if (requestId !== searchRequestId) return;
+
     if (!response.ok) {
-      showState('error', '搜索失败', `服务器返回 HTTP ${response.status}。`);
+      let errorData = null;
+      try {
+        errorData = await response.json();
+      } catch {
+        // Keep the HTTP fallback for non-JSON proxy/server errors.
+      }
+      if (requestId !== searchRequestId) return;
+      if (errorData?.code === 'INDEX_NOT_READY') {
+        showSearchError('请先构建索引并重启搜索服务。', '索引未就绪', '索引尚未就绪。');
+      } else {
+        showSearchError(`服务器返回 HTTP ${response.status}。`);
+      }
       return;
     }
 
     const data = await response.json();
+    if (requestId !== searchRequestId) return;
     renderSearchData(data, query, page);
   } catch (error) {
-    showState('error', '搜索失败', error.message || '无法连接到搜索服务器。');
+    if (error.name === 'AbortError' || requestId !== searchRequestId) return;
+    showSearchError(error.message || '无法连接到搜索服务器。');
   } finally {
-    els.submit.disabled = false;
-    els.submit.textContent = '搜索';
-    els.resultsPanel.setAttribute('aria-busy', 'false');
+    if (requestId === searchRequestId) {
+      activeSearchController = null;
+      setSearchBusy(false);
+    }
   }
 }
 
 function renderSearchData(data, query, page) {
   const total = Number(data.total || 0);
   const elapsed = Number(data.time_ms || 0);
+  const totalPages = Math.ceil(total / RESULTS_PER_PAGE);
+  if (totalPages === 0 && page > 1) {
+    currentPage = 1;
+    page = 1;
+    updateUrl(query, 1, true);
+  }
+  if (totalPages > 0 && page > totalPages) {
+    currentPage = totalPages;
+    updateUrl(query, totalPages, true);
+    doSearch(query, totalPages);
+    return;
+  }
+
   const start = total ? (page - 1) * RESULTS_PER_PAGE + 1 : 0;
   const end = Math.min(page * RESULTS_PER_PAGE, total);
 
@@ -115,8 +170,7 @@ function renderSearchData(data, query, page) {
     ? `${start}-${end} / ${formatNumber(total)} 条结果，耗时 ${elapsed.toFixed(1)} ms`
     : `未找到 "${query}" 的相关结果`;
 
-  els.queryPill.textContent = query;
-  els.queryPill.classList.remove('hidden');
+  showQueryPill(query);
 
   if (data.results && data.results.length > 0) {
     els.state.classList.add('hidden');
@@ -128,7 +182,6 @@ function renderSearchData(data, query, page) {
     showState('empty', '未找到匹配页面', '尝试更宽泛的关键词，或者先用爬取数据构建索引。', false);
   }
 
-  const totalPages = Math.ceil(total / RESULTS_PER_PAGE);
   if (totalPages > 1) {
     els.pagination.classList.remove('hidden');
     els.pagination.innerHTML = renderPagination(page, totalPages);
@@ -140,24 +193,29 @@ function renderSearchData(data, query, page) {
 
 function renderResult(result, rank) {
   const rawUrl = result.url || '';
-  const url = escapeHtml(rawUrl);
+  const navigationUrl = safeNavigationUrl(rawUrl);
+  const href = escapeAttribute(navigationUrl || '#');
+  const urlTitle = escapeAttribute(rawUrl);
   const title = escapeHtml(result.title || rawUrl || '(no title)');
   const snippet = sanitizeSnippet(result.snippet || '该页面无可用预览文本。');
   const size = result.size ? `<span>${formatSize(result.size)}</span>` : '';
   const host = escapeHtml(getHost(rawUrl) || rawUrl);
+  const titleMarkup = navigationUrl
+    ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${title}</a>`
+    : `<span class="result-title-text">${title}</span>`;
 
   return `
     <li class="result-item">
       <div class="result-kicker">
         <span class="result-rank">${rank}</span>
-        <span class="result-url" title="${url}">${host}</span>
+        <span class="result-url" title="${urlTitle}">${host}</span>
       </div>
       <div class="result-title">
-        <a href="${url}" target="_blank" rel="noopener noreferrer">${title}</a>
+        ${titleMarkup}
       </div>
       <div class="result-snippet">${snippet}</div>
       <div class="result-meta">
-        <a href="#" class="snapshot-link" data-url="${escapeHtml(encodeURIComponent(rawUrl))}">缓存快照</a>
+        <a href="#" class="snapshot-link" data-url="${escapeAttribute(encodeURIComponent(rawUrl))}">缓存快照</a>
         ${size}
       </div>
     </li>`;
@@ -190,16 +248,30 @@ function renderPagination(current, total) {
 }
 
 function setLoading(query) {
-  els.submit.disabled = true;
-  els.submit.textContent = '搜索中...';
-  els.resultsPanel.setAttribute('aria-busy', 'true');
+  setSearchBusy(true);
   els.results.innerHTML = '';
   els.pagination.classList.add('hidden');
   els.pagination.innerHTML = '';
-  els.queryPill.textContent = query;
-  els.queryPill.classList.remove('hidden');
+  showQueryPill(query);
   els.stats.textContent = '正在搜索本地索引...';
   showState('loading', '搜索索引中', '正在查找匹配的文档和缓存元数据。', true);
+}
+
+function setSearchBusy(isBusy) {
+  els.submit.disabled = isBusy;
+  els.submit.textContent = isBusy ? '搜索中...' : '搜索';
+  els.resultsPanel.setAttribute('aria-busy', String(isBusy));
+}
+
+function showQueryPill(query) {
+  els.queryPill.textContent = query;
+  els.queryPill.title = query;
+  els.queryPill.classList.remove('hidden');
+}
+
+function showSearchError(message, title = '搜索失败', stats = '搜索失败，请稍后重试。') {
+  els.stats.textContent = stats;
+  showState('error', title, message);
 }
 
 function showState(kind, title, message, keepResultsHidden = true) {
@@ -213,36 +285,69 @@ function showState(kind, title, message, keepResultsHidden = true) {
 }
 
 function resetSearch() {
+  searchRequestId++;
+  if (activeSearchController) activeSearchController.abort();
+  activeSearchController = null;
+
   currentQuery = '';
   currentPage = 1;
+  setSearchBusy(false);
   els.stats.textContent = '输入关键词开始搜索。';
+  els.queryPill.textContent = '';
+  els.queryPill.removeAttribute('title');
   els.queryPill.classList.add('hidden');
   els.results.innerHTML = '';
   els.pagination.classList.add('hidden');
+  els.pagination.innerHTML = '';
   showState('empty', '准备搜索', '索引数据就绪后，搜索结果和缓存快照将在此显示。');
 }
 
-function openSnapshot(encodedUrl) {
+function openSnapshot(encodedUrl, trigger) {
   const decodedUrl = safeDecode(encodedUrl);
+  snapshotTrigger = trigger;
   els.snapshotUrl.textContent = decodedUrl || '缓存页面';
   els.snapshotLoading.classList.remove('hidden');
   els.snapshotFrame.src = `/api/snapshot?url=${encodedUrl}&word=${encodeURIComponent(currentQuery)}`;
   els.overlay.classList.remove('hidden');
+  els.background.forEach((element) => { element.inert = true; });
   document.body.style.overflow = 'hidden';
   els.snapshotClose.focus();
 }
 
 function closeSnapshot() {
+  const trigger = snapshotTrigger;
+  snapshotTrigger = null;
   els.overlay.classList.add('hidden');
+  els.background.forEach((element) => { element.inert = false; });
   els.snapshotFrame.src = 'about:blank';
   els.snapshotUrl.textContent = '正在加载快照...';
   document.body.style.overflow = '';
+
+  if (trigger && trigger.isConnected) trigger.focus();
+  else els.input.focus();
 }
 
-function updateUrl(query) {
+function updateUrl(query, page, replace = false) {
   const url = new URL(window.location);
   url.searchParams.set('q', query);
-  window.history.pushState({}, '', url);
+  if (page > 1) url.searchParams.set('p', String(page));
+  else url.searchParams.delete('p');
+  const method = replace ? 'replaceState' : 'pushState';
+  window.history[method]({}, '', url);
+}
+
+function getUrlSearchState() {
+  const params = new URLSearchParams(window.location.search);
+  const query = normalizeQuery(params.get('q') || '');
+  const page = Number(params.get('p'));
+  return {
+    query,
+    page: Number.isSafeInteger(page) && page > 0 && page <= 2147483647 ? page : 1,
+  };
+}
+
+function normalizeQuery(value) {
+  return String(value || '').trim().slice(0, MAX_QUERY_LENGTH);
 }
 
 function sanitizeSnippet(snippet) {
@@ -299,6 +404,26 @@ function escapeHtml(value) {
   const div = document.createElement('div');
   div.textContent = String(value);
   return div.innerHTML;
+}
+
+function escapeAttribute(value) {
+  const replacements = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  };
+  return String(value).replace(/[&<>"']/g, (character) => replacements[character]);
+}
+
+function safeNavigationUrl(value) {
+  try {
+    const url = new URL(String(value));
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : '';
+  } catch {
+    return '';
+  }
 }
 
 function formatNumber(value) {

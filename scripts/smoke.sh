@@ -3,8 +3,9 @@ set -eu
 
 BUILD_DIR="${BUILD_DIR:-build}"
 
-cmake -S . -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build "$BUILD_DIR"
+ctest --test-dir "$BUILD_DIR" --output-on-failure
 
 "$BUILD_DIR/tse-serve" --help >/dev/null
 

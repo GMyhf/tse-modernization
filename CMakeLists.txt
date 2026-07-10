@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(TSE VERSION 2.0 LANGUAGES C CXX)
 
+include(CTest)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -35,13 +37,17 @@ target_include_directories(tse_shared PUBLIC
 )
 target_compile_options(tse_shared PRIVATE
     -Wall -Wextra -Wno-unused-parameter
-    -Wno-deprecated-non-prototype
 )
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(tse_shared PRIVATE -Wno-deprecated-non-prototype)
+endif()
 
 # ------------------------------------------------------------------
 # Generate flex lexers in the build tree. The generated C files are
 # intentionally not committed; CMake recreates them from the .l sources.
 # ------------------------------------------------------------------
+
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 FLEX_TARGET(TseUriLexer
     ${CMAKE_CURRENT_SOURCE_DIR}/tse/uri/uri.l
@@ -80,6 +86,7 @@ target_include_directories(tse_uri_lex PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/tse/uri
     ${CMAKE_CURRENT_SOURCE_DIR}/tse/lib
 )
+target_link_libraries(tse_uri_lex PUBLIC tse_stack)
 # Flex-generated code needs relaxed warnings
 target_compile_options(tse_uri_lex PRIVATE -w)
 
@@ -92,6 +99,7 @@ target_include_directories(tse_hlink_lex PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/tse/hlink
     ${CMAKE_CURRENT_SOURCE_DIR}/tse/uri
 )
+target_link_libraries(tse_hlink_lex PUBLIC tse_uri_lex)
 target_compile_options(tse_hlink_lex PRIVATE -w)
 
 # === Crawling module executable ===
@@ -136,8 +144,10 @@ target_compile_options(tse PRIVATE
     -Wextra
     -Wno-unused-parameter
     -Wno-deprecated-declarations
-    -Wno-deprecated-non-prototype
 )
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(tse PRIVATE -Wno-deprecated-non-prototype)
+endif()
 
 # === Index module tools ===
 
@@ -208,26 +218,64 @@ target_compile_options(tse-iidx PRIVATE
 
 # === TSE Search Server ===
 
-# Unit tests
-add_executable(tse-tests
-    tests/test_search_engine.cpp
-)
-target_include_directories(tse-tests PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/serve
-)
-target_compile_options(tse-tests PRIVATE
-    -Wall -Wextra -Wno-unused-parameter
-    -std=c++17
-)
+if(BUILD_TESTING)
+    add_executable(tse-tests
+        tests/test_search_engine.cpp
+    )
+    target_include_directories(tse-tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/serve
+    )
+    target_compile_options(tse-tests PRIVATE
+        -Wall -Wextra -Wno-unused-parameter
+        -std=c++17
+    )
+
+    add_executable(tse-http-tests
+        tests/test_http_client.cpp
+        tse/Http.cpp
+        tse/Page.cpp
+        tse/Url.cpp
+    )
+    target_include_directories(tse-http-tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tse
+        ${CMAKE_CURRENT_SOURCE_DIR}/tse/include
+    )
+    target_link_libraries(tse-http-tests PRIVATE
+        tse_shared
+        tse_stack
+        tse_misc
+        tse_uri_lex
+        tse_hlink_lex
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+    )
+    target_compile_options(tse-http-tests PRIVATE
+        -Wall -Wextra -Wno-unused-parameter
+        -Wno-deprecated-declarations
+    )
+
+    add_test(NAME tse-search-engine COMMAND tse-tests)
+    add_test(NAME tse-http-client COMMAND tse-http-tests)
+    set_tests_properties(tse-http-client PROPERTIES
+        TIMEOUT 20
+        SKIP_RETURN_CODE 77
+    )
+    add_test(NAME tse-index-pipeline
+        COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_index_pipeline.sh
+            $<TARGET_FILE:tse-docindex>
+            $<TARGET_FILE:tse-docsegment>
+            $<TARGET_FILE:tse-fidx>
+            $<TARGET_FILE:tse-iidx>
+    )
+    set_tests_properties(tse-index-pipeline PROPERTIES TIMEOUT 30)
+endif()
 
 add_executable(tse-serve
     serve/main.cpp
 )
 target_include_directories(tse-serve PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/serve
-)
-target_link_libraries(tse-serve PRIVATE
-    tse_chseg
 )
 target_compile_options(tse-serve PRIVATE
     -Wall -Wextra -Wno-unused-parameter

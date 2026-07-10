@@ -8,6 +8,7 @@
 
 extern pthread_mutex_t mymutex;
 extern map<string,string> mapCacheHostLookup;
+extern pthread_mutex_t mutexCacheHost;
 extern vector<string> vsUnreachHost;
 extern char **ParseRobot( char *data, char len);
 
@@ -37,8 +38,142 @@ pthread_mutex_t mutexReplicas = PTHREAD_MUTEX_INITIALIZER;
 
 map<unsigned long,unsigned long> mapIpBlock;
 bool b_fOver;
+unsigned int activeFetches = 0;  // protected by mutexCollection
+volatile sig_atomic_t g_crawl_shutdown = 0;
 //multimap<string,string, less<string> > mmapUrls;
 multimap<string,string > mmapUrls;
+
+namespace {
+
+string NormalizeRedirectPath(const string& pathAndQuery)
+{
+	const string::size_type queryStart = pathAndQuery.find('?');
+	string input = pathAndQuery.substr(0, queryStart);
+	const string query = queryStart == string::npos ? "" : pathAndQuery.substr(queryStart);
+	string output;
+	auto removeLastSegment = [&output] {
+		const string::size_type slash = output.rfind('/');
+		if (slash == string::npos) output.clear();
+		else output.erase(slash);
+	};
+
+	while (!input.empty()) {
+		if (input.rfind("../", 0) == 0) {
+			input.erase(0, 3);
+		} else if (input.rfind("./", 0) == 0) {
+			input.erase(0, 2);
+		} else if (input.rfind("/./", 0) == 0) {
+			input.replace(0, 3, "/");
+		} else if (input == "/.") {
+			input = "/";
+		} else if (input.rfind("/../", 0) == 0) {
+			input.replace(0, 4, "/");
+			removeLastSegment();
+		} else if (input == "/..") {
+			input = "/";
+			removeLastSegment();
+		} else if (input == "." || input == "..") {
+			input.clear();
+		} else {
+			const string::size_type nextSlash = input.front() == '/'
+				? input.find('/', 1) : input.find('/');
+			if (nextSlash == string::npos) {
+				output += input;
+				input.clear();
+			} else {
+				output += input.substr(0, nextSlash);
+				input.erase(0, nextSlash);
+			}
+		}
+	}
+
+	if (output.empty()) output = "/";
+	return output + query;
+}
+
+bool ResolveRedirectUrl(const string& baseUrl, const string& location, string& resolved)
+{
+	if (location.empty() || location.size() > URL_LEN) return false;
+	if (CStrFun::FindCase(location, "http://") == 0 ||
+		CStrFun::FindCase(location, "https://") == 0) {
+		resolved = location;
+	} else {
+		CUrl base;
+		if (!base.ParseUrlEx(baseUrl)) return false;
+		const string scheme = base.m_eScheme == SCHEME_HTTPS ? "https" : "http";
+		string authority = base.m_sHost;
+		const bool nonDefaultPort =
+			(base.m_eScheme == SCHEME_HTTPS && base.m_nPort != DEFAULT_HTTPS_PORT) ||
+			(base.m_eScheme == SCHEME_HTTP && base.m_nPort != DEFAULT_HTTP_PORT);
+		if (nonDefaultPort) authority += ":" + CStrFun::itos(base.m_nPort);
+
+		if (location.front() == '#') {
+			resolved = base.m_sUrl;
+		} else if (location.rfind("//", 0) == 0) {
+			resolved = scheme + ":" + location;
+		} else if (location.front() == '/') {
+			resolved = scheme + "://" + authority + location;
+		} else {
+			string path = base.m_sPath;
+			const string::size_type query = path.find('?');
+			if (query != string::npos) path.resize(query);
+			if (location.front() == '?') {
+				resolved = scheme + "://" + authority + path + location;
+			} else {
+				const string::size_type slash = path.rfind('/');
+				const string directory = slash == string::npos ? "/" : path.substr(0, slash + 1);
+				resolved = scheme + "://" + authority + directory + location;
+			}
+		}
+	}
+
+	CUrl parsed;
+	if (!parsed.ParseUrlEx(resolved)) return false;
+
+	const string scheme = parsed.m_eScheme == SCHEME_HTTPS ? "https" : "http";
+	string authority = parsed.m_sHost;
+	const bool nonDefaultPort =
+		(parsed.m_eScheme == SCHEME_HTTPS && parsed.m_nPort != DEFAULT_HTTPS_PORT) ||
+		(parsed.m_eScheme == SCHEME_HTTP && parsed.m_nPort != DEFAULT_HTTP_PORT);
+	if (nonDefaultPort) authority += ":" + CStrFun::itos(parsed.m_nPort);
+	resolved = scheme + "://" + authority + NormalizeRedirectPath(parsed.m_sPath);
+	if (resolved.size() > URL_LEN) return false;
+
+	CUrl canonical;
+	if (!canonical.ParseUrlEx(resolved)) return false;
+	resolved = canonical.m_sUrl;
+	return true;
+}
+
+void RewriteDecodedResponseHeaders(CPage& page)
+{
+	string rewritten;
+	size_t start = 0;
+	while (start < page.m_sHeader.size()) {
+		size_t end = page.m_sHeader.find('\n', start);
+		if (end == string::npos) end = page.m_sHeader.size();
+		string line = page.m_sHeader.substr(start, end - start);
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+
+		bool omit = false;
+		const size_t colon = line.find(':');
+		if (colon != string::npos) {
+			string field = line.substr(0, colon);
+			CStrFun::Str2Lower(field, field.size());
+			omit = field == "content-encoding" || field == "content-length" ||
+				field == "transfer-encoding";
+		}
+		if (!omit && !line.empty()) rewritten += line + "\r\n";
+		if (end == page.m_sHeader.size()) break;
+		start = end + 1;
+	}
+	rewritten += "Content-Length: " + CStrFun::itos(page.m_nLenContent) + "\r\n";
+	page.m_sHeader.swap(rewritten);
+	page.m_nLenHeader = static_cast<int>(page.m_sHeader.size());
+	page.m_sContentEncoding.clear();
+}
+
+} // namespace
 
 typedef map<unsigned long,unsigned long>::value_type valTypeIpBlock;
 typedef map<string,string>::value_type mvalType;
@@ -150,10 +285,10 @@ void SaveUnvisitedUrl()
 ***********************************************************************/
 void* CCrawl::fetch(void *arg)
 {
-	string strUrl,host;
+	string strUrl;
 
 	int	nGSock = -1;
-	string	strGHost = "";
+	string	strGEndpoint;
 
 	// create a Tianwang file for output the raw page data
 	string ofsName = DATA_TIANWANG_FILE + "." + CStrFun::itos((long long)(uintptr_t)pthread_self());
@@ -163,60 +298,58 @@ void* CCrawl::fetch(void *arg)
 	ofsName = DATA_LINK4SE_FILE + "." + CStrFun::itos((long long)(uintptr_t)pthread_self());
 	CLink4SEFile link4SEFile(ofsName);
 
-	int iSleepCnt=0;
 	for(;;){
+		bool haveUrl = false;
+		bool shouldStop = false;
+
 		pthread_mutex_lock(&mutexCollection);
-		//if( !mmapUrls.empty() ){
-		int cnt = mmapUrls.size();
-		if(cnt > 0){
+		int cnt = static_cast<int>(mmapUrls.size());
+		if (g_crawl_shutdown) {
+			shouldStop = true;
+		} else if(cnt > 0){
 			cout << "collection has: " << cnt << " unvisited urls" << endl;
 			multimap<string,string>::iterator it=mmapUrls.begin();
-			if( it != mmapUrls.end() ){
-				// get an URL
-				strUrl = (*it).second;
-
-				// remove it from the collection
-				mmapUrls.erase( it );
-
-				pthread_mutex_unlock(&mutexCollection);
-
-				// parse URL
-				CUrl iUrl;
-				if( iUrl.ParseUrlEx(strUrl) == false ){
-					cout << "ParseUrlEx error in fetch(): " << strUrl << endl;
-					continue;
-				}
-
-				if( strGHost != iUrl.m_sHost ){
-					close( nGSock );
-					nGSock = -1;
-					strGHost = iUrl.m_sHost;
-				}
-
-				(( CCrawl* )arg)->DownloadFile(&tianwangFile,&link4SEFile,iUrl,nGSock);
-
-				cnt = 0;
-			} else {
-				pthread_mutex_unlock(&mutexCollection);
-			}
+			strUrl = (*it).second;
+			mmapUrls.erase(it);
+			haveUrl = true;
+			activeFetches++;
 		} else {
-			pthread_mutex_unlock(&mutexCollection);
+			shouldStop = b_fOver && activeFetches == 0;
+		}
+		pthread_mutex_unlock(&mutexCollection);
+
+		if (shouldStop) break;
+
+		if (!haveUrl) {
 			usleep(1000);
-			iSleepCnt++;
+			continue;
 		}
 
-		if( b_fOver == true && iSleepCnt==200)
-			break;
-		/*
-		if( b_fOver == true ){
-			break;
-		} else if( cnt == 100 ) {
-			cout << "w.";
-			cnt = 0;
+		// parse URL
+		CUrl iUrl;
+		if( iUrl.ParseUrlEx(strUrl) == false ){
+			cout << "ParseUrlEx error in fetch(): " << strUrl << endl;
+			pthread_mutex_lock(&mutexCollection);
+			activeFetches--;
+			pthread_mutex_unlock(&mutexCollection);
+			continue;
 		}
-		*/
+
+		const string endpoint = CStrFun::itos(static_cast<int>(iUrl.m_eScheme)) +
+			":" + iUrl.m_sHost + ":" + CStrFun::itos(iUrl.m_nPort);
+		if( strGEndpoint != endpoint ){
+			if (nGSock >= 0) close(nGSock);
+			nGSock = -1;
+			strGEndpoint = endpoint;
+		}
+
+		(( CCrawl* )arg)->DownloadFile(&tianwangFile,&link4SEFile,iUrl,nGSock);
+		pthread_mutex_lock(&mutexCollection);
+		activeFetches--;
+		pthread_mutex_unlock(&mutexCollection);
 	}
 
+	if (nGSock >= 0) close(nGSock);
 	tianwangFile.Close();
 	link4SEFile.Close();
 	return nullptr;
@@ -241,6 +374,7 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 		*location = NULL;
 	int file_length = 0;
 	string strUrlLocation = "";
+	string currentUrl = iUrl.m_sUrl;
 	int nSock = nGSock;
 
 	cout << "1. pid=" << pthread_self() << " sock = " << nGSock << endl;
@@ -255,7 +389,7 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 
 	int nCount = 0;
 	while( file_length == -300 ){ // moved to an another place
-		if( strlen(location) > URL_LEN-1 || nCount == 3 || strlen(location)==0 ){
+		if (!location || strlen(location) > URL_LEN || nCount == 3 || *location == '\0') {
 			if( location )
 			{
 				//pthread_mutex_lock(&mutexMemory); 
@@ -266,7 +400,7 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 			break;
 		}
 
-		strUrlLocation = location;
+		const string redirectLocation = location;
 		if(location)
 		{
 			//pthread_mutex_lock(&mutexMemory);
@@ -274,35 +408,13 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 			//pthread_mutex_unlock(&mutexMemory);
 		}
 
-		string::size_type idx1 = CStrFun::FindCase(strUrlLocation, "http");
-		if( idx1 != 0 ){
-			char c1 = iUrl.m_sUrl.at(iUrl.m_sUrl.length()-1);
-			char c2 = strUrlLocation.at(0);
-
-			if( c2 == '/' ){
-				strUrlLocation = "http://" + iUrl.m_sHost + strUrlLocation;
-			}else if(  c1!='/' && c2!='/'){
-				string::size_type idx;
-                                                                                                        
-                                idx = iUrl.m_sUrl.rfind('/');
-                                if( idx != string::npos ){
-                                        if( idx > 6 ){ // > strlen("http://..")
-                                                strUrlLocation = iUrl.m_sUrl.substr(0, idx+1) + strUrlLocation;
-                                        } else {
-                                                strUrlLocation = iUrl.m_sUrl + "/" + strUrlLocation;
-                                        }
-                                                                                                        
-                                } else {
-					file_length = -1;
-					break;
-                                }
-			} else {
-				if( c1=='/' ){
-                                        strUrlLocation = iUrl.m_sUrl + strUrlLocation;
-                                } else {
-                                        strUrlLocation = iUrl.m_sUrl + "/" + strUrlLocation;
-                                }
-                        }
+		if (!ResolveRedirectUrl(currentUrl, redirectLocation, strUrlLocation)) {
+			file_length = -1;
+			break;
+		}
+		if (strUrlLocation == currentUrl) {
+			file_length = -1;
+			break;
 		}
 
 		CPage iPage;
@@ -312,14 +424,21 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 		}
 
 		cout << "2. pid=" << pthread_self() << " sock = " << nGSock << endl;
-		file_length = http.Fetch( strUrlLocation, &downloaded_file, &fileHead, &location, &nSock);
+		currentUrl = strUrlLocation;
+		file_length = http.Fetch(currentUrl, &downloaded_file, &fileHead, &location, &nSock);
 		nCount++;
 	}
+	CUrl effectiveUrl;
+	if (!effectiveUrl.ParseUrlEx(currentUrl)) effectiveUrl = iUrl;
 
+	if (currentUrl != iUrl.m_sUrl && nSock >= 0) {
+		close(nSock);
+		nSock = -1;
+	}
 	nGSock = nSock;
 
 	if(file_length == -1){ // unreachable, skipped.
-		cout << "!-: " << iUrl.m_sUrl << endl;
+		cout << "!-: " << currentUrl << endl;
 		//pthread_mutex_lock(&mutexMemory);
 		if (fileHead)
 		{
@@ -331,7 +450,7 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 		}
 		//pthread_mutex_unlock(&mutexMemory);
 
-		cout << "-unreach host: " << iUrl.m_sHost << endl;;
+		cout << "-unreach host: " << effectiveUrl.m_sHost << endl;;
 		return;
 	}
 
@@ -348,9 +467,9 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 		//pthread_mutex_unlock(&mutexMemory);
 
 		// save unreach host
-                SaveUnreachHost(iUrl.m_sHost);
+		        SaveUnreachHost(effectiveUrl.m_sHost);
 
-		cout << "-out of block host: " << iUrl.m_sHost << endl;;
+		cout << "-out of block host: " << effectiveUrl.m_sHost << endl;;
 		return;
 	}
 
@@ -365,7 +484,7 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 			free(downloaded_file); downloaded_file=NULL;
 		}
 		//pthread_mutex_unlock(&mutexMemory);
-		cout << "-invalid host: " << iUrl.m_sHost << endl;
+		cout << "-invalid host: " << effectiveUrl.m_sHost << endl;
 		return;
 	}
 
@@ -383,11 +502,11 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 
 		if( m_ofsLink4HistoryFile ){
 			pthread_mutex_lock(&mutexLink4HistoryFile);
-			m_ofsLink4HistoryFile << iUrl.m_sUrl << endl;;
+			m_ofsLink4HistoryFile << currentUrl << endl;;
 			pthread_mutex_unlock(&mutexLink4HistoryFile);
 		}
 
-		cout << "-imgage host: " << iUrl.m_sHost << endl;
+		cout << "-imgage host: " << effectiveUrl.m_sHost << endl;
 		return;
 	}
 
@@ -436,11 +555,11 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 		//pthread_mutex_unlock(&mutexMemory);
 		close(nGSock);
 		nGSock = -1;
-		cout << "-size0 host: " << iUrl.m_sHost << endl;
+		cout << "-size0 host: " << effectiveUrl.m_sHost << endl;
 		return;
 	}
 
-	CPage iPage(iUrl.m_sUrl, strUrlLocation, fileHead, downloaded_file, file_length);
+	CPage iPage(currentUrl, strUrlLocation, fileHead, downloaded_file, file_length);
 	//pthread_mutex_lock(&mutexMemory);
 	if (fileHead)
 	{
@@ -453,6 +572,7 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 	//pthread_mutex_unlock(&mutexMemory);
 
 	iPage.ParseHeaderInfo(iPage.m_sHeader);
+	iPage.m_sLocation = currentUrl == iUrl.m_sUrl ? "" : currentUrl;
 
 	if( iPage.m_bConnectionState == false ){
 		close(nGSock);
@@ -474,7 +594,7 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 		iPage.m_sContentType != "application/vnd.ms-execl" &&
 		iPage.m_sContentType != "application/vnd.ms-powerpoint" ){
 
-		cout << "-unwant type  host: " << iUrl.m_sHost << endl;
+		cout << "-unwant type  host: " << effectiveUrl.m_sHost << endl;
 		return;
 	}
 
@@ -485,36 +605,62 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 			<< iPage.m_sContentEncoding << endl;
 	#endif
 
-	std::vector<char> sUnzipContent(1024000);
-	int  nUnzipLength = 0;
-	if( iPage.m_sContentEncoding == "gzip" 
-		&& iPage.m_sContentType == "text/html" ){
+	const bool isGzip = iPage.m_sContentEncoding == "gzip" ||
+		iPage.m_sContentEncoding == "x-gzip";
+	const bool isDeflate = iPage.m_sContentEncoding == "deflate";
+	if (isGzip || isDeflate) {
+		constexpr size_t kMaxInflatedSize = 5 * 1024 * 1024;
+		auto inflateContent = [&](int windowBits, string& output) {
+			z_stream stream = {};
+			stream.next_in = reinterpret_cast<Bytef*>(
+				const_cast<char*>(iPage.m_sContent.data()));
+			stream.avail_in = static_cast<uInt>(iPage.m_sContent.size());
 
-		gzFile zip;  
-		string ofsGzipName;
+			if (inflateInit2(&stream, windowBits) != Z_OK) return false;
 
-		ofsGzipName = CStrFun::itos((long long)(uintptr_t)pthread_self()) + ".gz";
-		ofstream ofsDownloadFile(ofsGzipName.c_str(),ios::trunc | ios::binary);
-		cout << "file_length: " << file_length << endl;
-               	ofsDownloadFile.write(iPage.m_sContent.c_str(), iPage.m_nLenContent);
-		ofsDownloadFile.close();
+			char chunk[32 * 1024];
+			int status = Z_OK;
+			output.clear();
+			while (status != Z_STREAM_END) {
+				stream.next_out = reinterpret_cast<Bytef*>(chunk);
+				stream.avail_out = sizeof(chunk);
+				status = inflate(&stream, Z_NO_FLUSH);
+				if (status != Z_OK && status != Z_STREAM_END) break;
 
-		zip = gzopen(ofsGzipName.c_str(),"rb");  
-		if( zip == NULL ){
-			cout << "Open zip file " << ofsGzipName.c_str() << " error." << endl;
-			exit(-1);
+				const size_t produced = sizeof(chunk) - stream.avail_out;
+				if (produced > kMaxInflatedSize - output.size()) {
+					status = Z_MEM_ERROR;
+					break;
+				}
+				output.append(chunk, produced);
+
+				if (status == Z_OK && produced == 0 && stream.avail_in == 0) {
+					status = Z_DATA_ERROR;
+					break;
+				}
+			}
+
+			inflateEnd(&stream);
+			return status == Z_STREAM_END;
+		};
+
+		string uncompressed;
+		bool inflated = inflateContent(isGzip ? MAX_WBITS + 16 : MAX_WBITS,
+			uncompressed);
+		// Some HTTP/1.1 servers send a raw RFC 1951 stream for "deflate".
+		if (!inflated && isDeflate) {
+			inflated = inflateContent(-MAX_WBITS, uncompressed);
 		}
-		nUnzipLength = gzread(zip, sUnzipContent.data(), 1024000);
-		if( nUnzipLength == -1 ){
-			cout << "Read zip file " << ofsGzipName.c_str() << " error." << endl;
-			exit(-1);
+		if (!inflated) {
+			cout << "-invalid or oversized compressed response host: "
+				<< effectiveUrl.m_sHost << endl;
+			return;
 		}
 
-   
-		sUnzipContent[nUnzipLength]=0;
-
-		gzclose(zip); 
-
+		iPage.m_sContent.swap(uncompressed);
+		iPage.m_nLenContent = static_cast<int>(iPage.m_sContent.size());
+		iPage.m_nContentLength = iPage.m_nLenContent;
+		RewriteDecodedResponseHeaders(iPage);
 	}
 
 
@@ -525,19 +671,29 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 	// because we can make sure the url in the setVisitedUrlMd5
 	// is not same(we have check it before insert it to the collection),
 	// we intert it directly.  however...
-	//iMD5.GenerateMD5( (unsigned char*)iPage.m_sUrl.c_str(), iPage.m_sUrl.length() );
-	iMD5.GenerateMD5( (unsigned char*)iUrl.m_sUrl.c_str(), iUrl.m_sUrl.length() );
+	iMD5.GenerateMD5( (unsigned char*)currentUrl.c_str(), currentUrl.length() );
 	strDigest = iMD5.ToString();
 
 	pthread_mutex_lock(&mutexVisitedUrlMD5);
-	if( setVisitedUrlMD5.find(strDigest) != setVisitedUrlMD5.end() ) {
+	const bool effectiveAlreadyVisited =
+		setVisitedUrlMD5.find(strDigest) != setVisitedUrlMD5.end();
+	if (!effectiveAlreadyVisited) {
+		setVisitedUrlMD5.insert(strDigest);
+		SaveVisitedUrlMD5(strDigest);
+	}
+	if (currentUrl != iUrl.m_sUrl) {
+		iMD5.GenerateMD5((unsigned char*)iUrl.m_sUrl.c_str(), iUrl.m_sUrl.length());
+		const string originDigest = iMD5.ToString();
+		if (setVisitedUrlMD5.find(originDigest) == setVisitedUrlMD5.end()) {
+			setVisitedUrlMD5.insert(originDigest);
+			SaveVisitedUrlMD5(originDigest);
+		}
+	}
+	if( effectiveAlreadyVisited ) {
 		cout << "!vurl: ";    //1.crawled already
 		pthread_mutex_unlock(&mutexVisitedUrlMD5);
 		return;
 	}
-		
-	setVisitedUrlMD5.insert(strDigest);
-	SaveVisitedUrlMD5(strDigest);
 	pthread_mutex_unlock(&mutexVisitedUrlMD5);
 
 
@@ -550,7 +706,7 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 	iMD5.GenerateMD5( (unsigned char*)iPage.m_sContent.c_str(), iPage.m_sContent.length() );
 	strDigest = iMD5.ToString();
 	pthread_mutex_lock(&mutexVisitedPageMD5);
-	replicas.insert(pair<string, string>(strDigest, iPage.m_sUrl));
+	replicas.insert(pair<string, string>(strDigest, currentUrl));
 	if( setVisitedPageMD5.find(strDigest) != setVisitedPageMD5.end() ) {
 		cout << "!vpage: ";		// crawled already
 		pthread_mutex_unlock(&mutexVisitedPageMD5);
@@ -574,11 +730,7 @@ void CCrawl::DownloadFile(CTianwangFile *pTianwangFile,
 
 	////////////////////
 	// save visited Urls
-	if( iPage.m_sLocation.length() < 1 ){
-		SaveVisitedUrl(iUrl.m_sUrl);
-	} else {
-		SaveVisitedUrl(iPage.m_sLocation);
-	}
+	SaveVisitedUrl(currentUrl);
 
 	//return;	// just crawl seeds
 
@@ -731,11 +883,7 @@ CCrawl::~CCrawl()
  *****************************************************************/
 static void SigTerm(int x)
 {
-	SaveUnvisitedUrl();
-	SaveReplicas("repli");
-
-	cout << "Terminated!" << endl;
-	exit(0);
+	g_crawl_shutdown = 1;
 }
 
 void CCrawl::GetVisitedUrlMD5()
@@ -934,16 +1082,14 @@ void CCrawl::SaveUnreachHost(string host)
 	CMD5 iMD5;
 	iMD5.GenerateMD5( (unsigned char*)host.c_str(), host.size() );
 	string strDigest = iMD5.ToString();
-	if(  setUnreachHostMD5.find(strDigest) == setUnreachHostMD5.end() ){
-		pthread_mutex_lock(&mutexUnreachHost);
-
+	pthread_mutex_lock(&mutexUnreachHost);
+	if( setUnreachHostMD5.find(strDigest) == setUnreachHostMD5.end() ){
 		setUnreachHostMD5.insert(strDigest);
 		if( m_ofsUnreachHostFile ){
 			m_ofsUnreachHostFile << host << endl;
 		}
-
-		pthread_mutex_unlock(&mutexUnreachHost);
 	}
+	pthread_mutex_unlock(&mutexUnreachHost);
 }
 
 void CCrawl::SaveLink4SE(CPage *iPage)
@@ -985,7 +1131,9 @@ bool CCrawl::SaveLink4SE031121(void  *arg)
 
 	memset(strDownloadTime, 0, 128);
 	time(&tDate);
-	strftime(strDownloadTime, 128, "%a, %d %b %Y %H:%M:%S GMT", gmtime(&tDate));
+	struct tm utcTime;
+	gmtime_r(&tDate, &utcTime);
+	strftime(strDownloadTime, 128, "%a, %d %b %Y %H:%M:%S GMT", &utcTime);
 
 	string links;
 	vector<string>::iterator it = vsParsedLinks.begin();
@@ -994,20 +1142,22 @@ bool CCrawl::SaveLink4SE031121(void  *arg)
 	}
 
 	m_ofsLink4SEFile << "version: 1.0\n";
-	if( iPage->m_sLocation.size() == 0 ){
-		m_ofsLink4SEFile << "url: " << iPage->m_sUrl;
-	}else{
-		m_ofsLink4SEFile << "url: " << iPage->m_sLocation;
+	m_ofsLink4SEFile << "url: " << iPage->m_sUrl;
+	if (iPage->m_sUrl != iUrl->m_sUrl) {
 		m_ofsLink4SEFile << "\norigin: " << iUrl->m_sUrl;
 	}
 
 	m_ofsLink4SEFile << "\ndate: " << strDownloadTime;	
 
-	if( mapCacheHostLookup.find(iUrl->m_sHost) == mapCacheHostLookup.end() ){
-                m_ofsLink4SEFile << "\nip: " << iUrl->m_sHost;
-        } else {
-                m_ofsLink4SEFile << "\nip: " << ( *(mapCacheHostLookup.find(iUrl->m_sHost)) ).second;
-        }
+	CUrl effectiveUrl;
+	const string effectiveHost = effectiveUrl.ParseUrlEx(iPage->m_sUrl)
+		? effectiveUrl.m_sHost : iUrl->m_sHost;
+	string cachedIp;
+	pthread_mutex_lock(&mutexCacheHost);
+	map<string,string>::const_iterator cached = mapCacheHostLookup.find(effectiveHost);
+	if (cached != mapCacheHostLookup.end()) cachedIp = cached->second;
+	pthread_mutex_unlock(&mutexCacheHost);
+	m_ofsLink4SEFile << "\nip: " << (cachedIp.empty() ? effectiveHost : cachedIp);
 
 	m_ofsLink4SEFile << "\noutdegree: " << vsParsedLinks.size();
 	m_ofsLink4SEFile << "\nlength: " << iPage->m_nLenHeader + links.size() + 1
@@ -1139,8 +1289,12 @@ void CCrawl::OpenFilesForOutput()
 void CCrawl::DoCrawl()
 {
 	/* set the signal function */
+	g_crawl_shutdown = 0;
+	pthread_mutex_lock(&mutexCollection);
+	b_fOver = false;
+	activeFetches = 0;
+	pthread_mutex_unlock(&mutexCollection);
 	signal(SIGTERM, SigTerm);
-	signal(SIGKILL, SigTerm);
 	signal(SIGINT, SigTerm);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGCHLD,SIG_IGN);
@@ -1173,20 +1327,21 @@ void CCrawl::DoCrawl()
 	// open the files for output
 	OpenFilesForOutput();
 
-	// Create thread ID structures. 
-	pthread_t *tids = (pthread_t*)malloc(NUM_WORKERS * sizeof(pthread_t)); 
-	if( tids == NULL){
-		cerr << "malloc error" << endl;
-	}
-
+	// Create worker threads and retain only successfully created IDs.
+	vector<pthread_t> tids;
+	tids.reserve(NUM_WORKERS);
 	for(unsigned int i=0; i< NUM_WORKERS; i++){
-		if( pthread_create( &tids[i], NULL, start, this))
+		pthread_t tid;
+		if( pthread_create(&tid, NULL, start, this)) {
 			cerr << "create threads error" << endl;
+		} else {
+			tids.push_back(tid);
+		}
 	}
 
 	string strUrl;
 	CPage iCPage;
-	while( getline(ifsSeed, strUrl) ){
+	while(!g_crawl_shutdown && getline(ifsSeed, strUrl)){
 		string::size_type idx;
 		
 		if(strUrl[0]=='\0' || strUrl[0]=='#' || strUrl[0]== '\n'){
@@ -1219,7 +1374,7 @@ void CCrawl::DoCrawl()
 	// Get the unvisited URL
 	ifstream ifsUnvisitedUrl(UNVISITED_FILE.c_str());
 	if( ifsUnvisitedUrl ){
-		while( getline(ifsUnvisitedUrl, strUrl) ){
+		while(!g_crawl_shutdown && getline(ifsUnvisitedUrl, strUrl)){
 			string::size_type idx;
 
 			if( strUrl[0]=='\0' || strUrl[0]=='#' || strUrl[0]== '\n'){
@@ -1242,18 +1397,21 @@ void CCrawl::DoCrawl()
 
 
 	// sleep(30);
+	pthread_mutex_lock(&mutexCollection);
 	b_fOver = true;
+	pthread_mutex_unlock(&mutexCollection);
 	cout << "finished to get all unvisited urls." << endl;
 
 	// Wait for the threads. 
-	for (unsigned int i = 0; i < NUM_WORKERS; ++i){
-		(void)pthread_join(tids[i], NULL);
+	for (pthread_t tid : tids){
+		(void)pthread_join(tid, NULL);
 	}	
 
-	cout << "closed " << NUM_WORKERS << " threads." << endl;
+	cout << "closed " << tids.size() << " threads." << endl;
 
 	SaveUnvisitedUrl();
 	SaveReplicas("repli");
+	if (g_crawl_shutdown) cout << "Terminated." << endl;
 
 	memset(strTime,0,128);
 	time(&tDate);
@@ -1355,7 +1513,10 @@ void CCrawl::AddUrl(const char * url)
 	CMD5 iMD5;
 	iMD5.GenerateMD5( (unsigned char*)iUrl.m_sHost.c_str(), iUrl.m_sHost.size() );
 	string strDigest = iMD5.ToString();
-	if( setUnreachHostMD5.find(strDigest) != setUnreachHostMD5.end() ){
+	pthread_mutex_lock(&mutexUnreachHost);
+	bool isUnreachable = setUnreachHostMD5.find(strDigest) != setUnreachHostMD5.end();
+	pthread_mutex_unlock(&mutexUnreachHost);
+	if( isUnreachable ){
 		//cout << "!unreach host! " << iUrl.m_sHost << endl;    
 		return;
 	}
@@ -1364,59 +1525,22 @@ void CCrawl::AddUrl(const char * url)
 	iMD5.GenerateMD5( (unsigned char*)strUrl.c_str(), strUrl.size() );
 	strDigest = iMD5.ToString();
 
-	if( setVisitedUrlMD5.find(strDigest) != setVisitedUrlMD5.end() ) {
-		// cout << "!visited! " << strUrl << endl;    
-		return;
-	}
+	// Check and reserve the URL atomically with respect to both deduplication sets.
+	pthread_mutex_lock(&mutexVisitedUrlMD5);
+	pthread_mutex_lock(&mutexUnvisitedUrlMD5);
+	bool isKnown = setVisitedUrlMD5.find(strDigest) != setVisitedUrlMD5.end() ||
+		setUnvisitedUrlMD5.find(strDigest) != setUnvisitedUrlMD5.end();
+	if( !isKnown ) setUnvisitedUrlMD5.insert(strDigest);
+	pthread_mutex_unlock(&mutexUnvisitedUrlMD5);
+	pthread_mutex_unlock(&mutexVisitedUrlMD5);
 
-	// if already in the collection, discard it
-	if( setUnvisitedUrlMD5.find(strDigest) != setUnvisitedUrlMD5.end() ){
-		// cout << "!in collection! " << strUrl << endl;    
-		return;
-	} else {
-		pthread_mutex_lock(&mutexUnvisitedUrlMD5);
-		setUnvisitedUrlMD5.insert(strDigest);
-       		pthread_mutex_unlock(&mutexUnvisitedUrlMD5);
-	}
+	if( isKnown ) return;
 
 	
 
-	// add
-	// make sure limited threads crawling on a site
-	int cnt = 0;
-	for(;;){
-		//if( mmapUrls.count(iUrl.m_sHost) < NUM_WORKERS_ON_A_SITE ){
-
-		if(1) {
-	        	//pthread_mutex_lock(&mutexVisitedUrlMD5);
-
-			// if crawled, discard it :) double secure
-			//if( setVisitedUrlMD5.find(strDigest) != setVisitedUrlMD5.end() ) {
-				//cout << "!v! " << strUrl << endl;    
-        			//pthread_mutex_unlock(&mutexVisitedUrlMD5);
-				//return;
-			//} else {
-
-	        		pthread_mutex_lock(&mutexVisitedUrlMD5);
-				mmapUrls.insert(mvalType( iUrl.m_sHost, strUrl));	
-        			pthread_mutex_unlock(&mutexVisitedUrlMD5);
-      				break;
-			//}
-		} else {
-			cnt++;
-			if( cnt % 100 == 0){
-				cout << "~";
-				//cnt = 0;
-			}
-
-	    	        // If we have waiting so long, we may remove it
-   	                if(cnt == 50000) {
-				cout << "romove it!!!!!!!!!!!!!!!!!!!" << endl;
-				break;
-			}
-			usleep(4000);
-		}
-
-	}
+	// Add to the frontier under the same mutex used by fetch().
+	pthread_mutex_lock(&mutexCollection);
+	mmapUrls.insert(mvalType( iUrl.m_sHost, strUrl));
+	pthread_mutex_unlock(&mutexCollection);
 
 }

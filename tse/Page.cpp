@@ -4,12 +4,149 @@
 #include <iostream>
 #include <string>
 #include <cstring>
+#include <charconv>
 #include <map>
+#include <string_view>
 #include <vector>
 #include <iterator>
 #include "Url.h"
 #include "Page.h"
 #include "StrFun.h"
+
+namespace {
+
+using std::string;
+using std::string_view;
+
+bool IsOptionalWhitespace(char value)
+{
+	return value == ' ' || value == '\t';
+}
+
+char LowerAscii(char value)
+{
+	if (value >= 'A' && value <= 'Z') {
+		return static_cast<char>(value + ('a' - 'A'));
+	}
+	return value;
+}
+
+bool EqualsIgnoreAsciiCase(string_view left, string_view right)
+{
+	if (left.size() != right.size()) return false;
+
+	for (size_t i = 0; i < left.size(); ++i) {
+		if (LowerAscii(left[i]) != LowerAscii(right[i])) return false;
+	}
+	return true;
+}
+
+bool StartsWithIgnoreAsciiCase(string_view value, string_view prefix)
+{
+	return value.size() >= prefix.size() &&
+		EqualsIgnoreAsciiCase(value.substr(0, prefix.size()), prefix);
+}
+
+string_view TrimOptionalWhitespace(string_view value)
+{
+	while (!value.empty() && IsOptionalWhitespace(value.front())) {
+		value.remove_prefix(1);
+	}
+	while (!value.empty() && IsOptionalWhitespace(value.back())) {
+		value.remove_suffix(1);
+	}
+	return value;
+}
+
+string LowerAsciiCopy(string_view value)
+{
+	string result(value);
+	for (char& character : result) character = LowerAscii(character);
+	return result;
+}
+
+template <typename Visitor>
+void VisitHeaderFields(const string& header, string_view fieldName,
+	Visitor visitor)
+{
+	size_t lineStart = 0;
+	while (lineStart < header.size()) {
+		size_t lineEnd = header.find_first_of("\r\n", lineStart);
+		if (lineEnd == string::npos) lineEnd = header.size();
+
+		const string_view line(header.data() + lineStart,
+			lineEnd - lineStart);
+		if (line.empty()) return;
+
+		const size_t colon = line.find(':');
+		if (colon != string_view::npos &&
+			EqualsIgnoreAsciiCase(line.substr(0, colon), fieldName) &&
+			!visitor(TrimOptionalWhitespace(line.substr(colon + 1)))) {
+			return;
+		}
+
+		if (lineEnd == header.size()) return;
+		lineStart = lineEnd + 1;
+		if (header[lineEnd] == '\r' && lineStart < header.size() &&
+			header[lineStart] == '\n') {
+			++lineStart;
+		}
+	}
+}
+
+bool FindHeaderField(const string& header, string_view fieldName,
+	string_view& value)
+{
+	bool found = false;
+	VisitHeaderFields(header, fieldName, [&](string_view fieldValue) {
+		value = fieldValue;
+		found = true;
+		return false;
+	});
+	return found;
+}
+
+string_view FirstHeaderLine(const string& header)
+{
+	const size_t lineEnd = header.find_first_of("\r\n");
+	return string_view(header.data(),
+		lineEnd == string::npos ? header.size() : lineEnd);
+}
+
+bool ParseNonNegativeDecimal(string_view value, int& result)
+{
+	if (value.empty()) return false;
+
+	int parsed = 0;
+	const char* begin = value.data();
+	const char* end = begin + value.size();
+	const auto conversion = std::from_chars(begin, end, parsed, 10);
+	if (conversion.ec != std::errc() || conversion.ptr != end || parsed < 0) {
+		return false;
+	}
+	result = parsed;
+	return true;
+}
+
+bool ContainsHeaderToken(string_view value, string_view token)
+{
+	size_t tokenStart = 0;
+	while (tokenStart <= value.size()) {
+		const size_t comma = value.find(',', tokenStart);
+		const size_t tokenEnd = comma == string_view::npos
+			? value.size() : comma;
+		if (EqualsIgnoreAsciiCase(
+				TrimOptionalWhitespace(value.substr(tokenStart,
+					tokenEnd - tokenStart)), token)) {
+			return true;
+		}
+		if (comma == string_view::npos) return false;
+		tokenStart = comma + 1;
+	}
+	return false;
+}
+
+} // namespace
 
 CPage::CPage()
 {
@@ -109,58 +246,57 @@ void CPage::ParseHeaderInfo(string strHeader)
 
 void CPage::GetStatusCode(string headerBuf)
 {
-	CStrFun::Str2Lower( headerBuf, headerBuf.length() );
+	m_nStatusCode = -1;
+	string_view statusLine = TrimOptionalWhitespace(FirstHeaderLine(headerBuf));
+	if (!StartsWithIgnoreAsciiCase(statusLine, "http/")) return;
 
-	const char *charIndex = strstr(headerBuf.c_str(), "http/");
-	if (charIndex == NULL)
-	{
-		m_nStatusCode = -1;
+	const size_t separator = statusLine.find_first_of(" \t");
+	if (separator == string_view::npos || separator <= sizeof("http/") - 1) {
 		return;
 	}
 
-	while(*charIndex != ' '){
-		charIndex++;
+	string_view status = TrimOptionalWhitespace(statusLine.substr(separator));
+	if (status.size() < 3 || status[0] < '0' || status[0] > '9' ||
+		status[1] < '0' || status[1] > '9' ||
+		status[2] < '0' || status[2] > '9' ||
+		(status.size() > 3 && !IsOptionalWhitespace(status[3]))) {
+		return;
 	}
-	charIndex++;
-	
-	int ret = sscanf(charIndex, "%i", &m_nStatusCode);
-	if (ret != 1)  m_nStatusCode = -1;
+
+	m_nStatusCode = (status[0] - '0') * 100 +
+		(status[1] - '0') * 10 + (status[2] - '0');
 }
 
 void CPage::GetContentLength(string headerBuf)
 {
-	CStrFun::Str2Lower( headerBuf, headerBuf.length() );
-
-	const char *charIndex = strstr(headerBuf.c_str(), "content-length");
-	if (charIndex == NULL) return;
-
-	while(*charIndex != ' '){
-		charIndex++;
+	m_nContentLength = 0;
+	bool found = false;
+	bool invalid = false;
+	int parsedLength = 0;
+	VisitHeaderFields(headerBuf, "content-length", [&](string_view value) {
+		int currentLength = 0;
+		if (!ParseNonNegativeDecimal(value, currentLength) ||
+			(found && currentLength != parsedLength)) {
+			invalid = true;
+			return false;
+		}
+		found = true;
+		parsedLength = currentLength;
+		return true;
+	});
+	if (invalid) {
+		m_nContentLength = -1;
+	} else if (found) {
+		m_nContentLength = parsedLength;
 	}
-	charIndex++;
-	
-	int ret = sscanf(charIndex, "%i", &m_nContentLength);
-	if (ret != 1)  m_nContentLength = -1;
 }
 
 void CPage::GetLocation(string headerBuf)
 {
-	string::size_type pre_idx,idx;
-	const string delims("\r\n");
-
-	string strBuf =  headerBuf;
-	CStrFun::Str2Lower( headerBuf, headerBuf.length() );
-
-	idx = headerBuf.find("location:");
-	if (idx != string::npos)
-	{
-		pre_idx = idx + sizeof("location: ") -1;
-		idx = headerBuf.find_first_of(delims, pre_idx );
-		if (idx != string::npos)
-		{
-			//m_sLocation = headerBuf.substr(pre_idx, idx - pre_idx);
-			m_sLocation = strBuf.substr(pre_idx, idx - pre_idx);
-		}
+	m_sLocation.clear();
+	string_view value;
+	if (FindHeaderField(headerBuf, "location", value)) {
+		m_sLocation.assign(value.data(), value.size());
 	}
 }
 
@@ -192,81 +328,42 @@ void CPage::GetCharset(string headerBuf)
 
 void CPage::GetContentEncoding(string headerBuf)
 {
-	string::size_type pre_idx,idx;
-	const string delims("\r\n");
-
-	CStrFun::Str2Lower( headerBuf, headerBuf.length() );
-
-	idx = headerBuf.find("content-encoding:");
-	if (idx != string::npos)
-	{
-		pre_idx = idx + sizeof("content-encoding: ") -1;
-		idx = headerBuf.find_first_of(delims, pre_idx );
-		if (idx != string::npos)
-		{
-			m_sContentEncoding = headerBuf.substr(pre_idx, idx - pre_idx);
-		}
+	m_sContentEncoding.clear();
+	string_view value;
+	if (FindHeaderField(headerBuf, "content-encoding", value)) {
+		m_sContentEncoding = LowerAsciiCopy(value);
 	}
 }
 
 void CPage::GetConnectionState(string headerBuf)
 {
-	string::size_type pre_idx,idx;
-	const string delims(";\r\n");
-
-	CStrFun::Str2Lower( headerBuf, headerBuf.length() );
-
-	idx = headerBuf.find("connection:");
-	if (idx != string::npos)
-	{
-		pre_idx = idx + sizeof("connection: ") -1;
-		idx = headerBuf.find_first_of(delims, pre_idx );
-		if (idx != string::npos)
-		{
-			string str = headerBuf.substr(pre_idx, idx - pre_idx);
-			//cout << "Connection state: " << str << endl;
-			//if (str == "close") m_bConnectionState = false;
-			if (str == "keep-alive") m_bConnectionState = true;
-		}
+	m_bConnectionState = false;
+	string_view value;
+	if (FindHeaderField(headerBuf, "connection", value) &&
+		!ContainsHeaderToken(value, "close") &&
+		ContainsHeaderToken(value, "keep-alive")) {
+		m_bConnectionState = true;
 	}
 }
 
 void CPage::GetContentType(string headerBuf)
 {
-	string::size_type pre_idx,idx;
-	const string delims(";\r\n");
+	m_sContentType.clear();
+	string_view value;
+	if (!FindHeaderField(headerBuf, "content-type", value)) return;
 
-	CStrFun::Str2Lower( headerBuf, headerBuf.size() );
-
-	idx = headerBuf.find("content-type:");
-	if (idx != string::npos)
-	{
-		pre_idx = idx + sizeof("content-type: ") -1;
-		idx = headerBuf.find_first_of(delims, pre_idx );
-		if (idx != string::npos)
-		{
-			m_sContentType = headerBuf.substr(pre_idx, idx - pre_idx);
-		}
-	}
+	const size_t parameter = value.find(';');
+	if (parameter != string_view::npos) value = value.substr(0, parameter);
+	m_sContentType = LowerAsciiCopy(TrimOptionalWhitespace(value));
 }
 
 
 void CPage::GetTransferEncoding(string headerBuf)
 {
-	string::size_type pre_idx,idx;
-	const string delims(";\r\n");
-
-	CStrFun::Str2Lower( headerBuf, headerBuf.size() );
-
-	idx = headerBuf.find("transfer-encoding:");
-	if ( idx != string::npos)
-	{
-		pre_idx = idx + sizeof("transfer-encoding: ") -1;
-		idx = headerBuf.find_first_of(delims, pre_idx );
-		if(idx != string::npos)
-		{
-			m_sTransferEncoding = headerBuf.substr(pre_idx, idx - pre_idx);
-		}
+	m_sTransferEncoding.clear();
+	string_view value;
+	if (FindHeaderField(headerBuf, "transfer-encoding", value)) {
+		m_sTransferEncoding = LowerAsciiCopy(value);
 	}
 }
 
@@ -307,14 +404,6 @@ bool CPage::IsFilterLink(string plink)
 	if( idx != string::npos ){
 		tmp = tmp.substr(idx+1);
 		idx = tmp.find("&");
-		if( idx != string::npos ) return true;
-	}
-
-	tmp = link;
-	idx = tmp.find("//");
-	if( idx != string::npos ){
-		tmp = tmp.substr(idx+1);
-		idx = tmp.find("//");
 		if( idx != string::npos ) return true;
 	}
 
@@ -857,7 +946,8 @@ bool CPage::FindRefLink4SE()
 	if( len < 8 ) return false;
 
 	len = len < URL_REFERENCE_LEN -1 ? len : URL_REFERENCE_LEN - 1;
-	strncpy( buf, buffer, len);
+	memcpy(buf, buffer, static_cast<size_t>(len));
+	buf[len] = '\0';
 
 /*first
  *------>
@@ -934,7 +1024,7 @@ bool CPage::FindRefLink4SE()
 		if( idx != string::npos ){
 			str = str.substr(0, idx);
 		}
-		if( str.size() == 0 || str.size() > URL_LEN - 1 
+		if( str.size() == 0 || str.size() > URL_LEN
 			|| str.size() < 4 ) continue;
 
 
@@ -1025,7 +1115,8 @@ bool CPage::FindRefLink4History()
 	if( len < 8 ) return false;
 
 	len = len < URL_REFERENCE_LEN/2 - 1? len : URL_REFERENCE_LEN/2 -1;
-	strncpy( buf, buffer, len);
+	memcpy(buf, buffer, static_cast<size_t>(len));
+	buf[len] = '\0';
 
 /*first
  *------>
@@ -1087,7 +1178,7 @@ bool CPage::FindRefLink4History()
 		//string::size_type idx;
 
 		str = m_RefLink4History[i].link;
-		if( str.size()==0 || str.size() > URL_LEN - 1 
+		if( str.size()==0 || str.size() > URL_LEN
 			|| str.size() < 4 ) continue;
 
 /*

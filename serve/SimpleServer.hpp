@@ -1,7 +1,7 @@
 /**
  * SimpleServer.hpp — Minimal HTTP/1.0 server for TSE
  *
- * Uses POSIX sockets (available on macOS). Single-threaded, blocking.
+ * Uses POSIX sockets (available on macOS) with bounded process concurrency.
  * Serves static files and dispatches API routes to handlers.
  */
 #pragma once
@@ -11,10 +11,15 @@
 #include <sstream>
 #include <map>
 #include <fstream>
+#include <functional>
 #include <vector>
+#include <chrono>
+#include <cerrno>
 #include <cstring>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/stat.h>
@@ -26,7 +31,6 @@ namespace tse {
 // ── graceful-shutdown machinery ────────────────────────────────────
 namespace {
     volatile sig_atomic_t g_shutdown = 0;
-    volatile sig_atomic_t g_requests = 0;
 
     void SignalHandler(int) { g_shutdown = 1; }
 }
@@ -48,8 +52,8 @@ struct HttpResponse {
         oss << "HTTP/1.0 " << status << " " << StatusText() << "\r\n";
         oss << "Content-Type: " << content_type << "\r\n";
         oss << "Content-Length: " << body.size() << "\r\n";
+        if (status == 405) oss << "Allow: GET\r\n";
         oss << "Connection: close\r\n";
-        oss << "Access-Control-Allow-Origin: *\r\n";
         oss << "\r\n";
         oss << body;
         return oss.str();
@@ -60,7 +64,11 @@ private:
         if (status == 200) return "OK";
         if (status == 404) return "Not Found";
         if (status == 400) return "Bad Request";
+        if (status == 405) return "Method Not Allowed";
+        if (status == 408) return "Request Timeout";
+        if (status == 414) return "URI Too Long";
         if (status == 500) return "Internal Server Error";
+        if (status == 503) return "Service Unavailable";
         return "Unknown";
     }
 };
@@ -69,18 +77,20 @@ using RouteHandler = std::function<void(const HttpRequest&, HttpResponse&)>;
 
 class SimpleServer {
 public:
-    SimpleServer(uint16_t port, const std::string& web_root)
-        : port_(port), web_root_(web_root) {}
+    SimpleServer(uint16_t port, const std::string& web_root,
+                 const std::string& bind_address = "127.0.0.1")
+        : port_(port), web_root_(web_root), bind_address_(bind_address) {}
 
     void AddRoute(const std::string& prefix, RouteHandler handler) {
         routes_[prefix] = std::move(handler);
     }
 
-    void Run() {
+    bool Run() {
+        g_shutdown = 0;
         int sock = socket(AF_INET, SOCK_STREAM, 0);
         if (sock < 0) {
             std::cerr << "Failed to create socket\n";
-            return;
+            return false;
         }
 
         int opt = 1;
@@ -88,41 +98,77 @@ public:
 
         struct sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
+        if (inet_pton(AF_INET, bind_address_.c_str(), &addr.sin_addr) != 1) {
+            std::cerr << "Invalid bind address: " << bind_address_ << "\n";
+            close(sock);
+            return false;
+        }
         addr.sin_port = htons(port_);
 
         if (bind(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
             std::cerr << "Failed to bind to port " << port_ << "\n";
             close(sock);
-            return;
+            return false;
         }
 
         if (listen(sock, SOMAXCONN) < 0) {
             std::cerr << "Failed to listen\n";
             close(sock);
-            return;
+            return false;
         }
 
         // Register signal handlers for graceful shutdown.
         struct sigaction sa{};
         sa.sa_handler = SignalHandler;
-        sa.sa_flags = SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
         sigaction(SIGTERM, &sa, nullptr);
         sigaction(SIGINT,  &sa, nullptr);
-        signal(SIGCHLD, SIG_IGN);  // auto-reap children (portable)
+        signal(SIGPIPE, SIG_IGN);
 
-        std::cout << "\n  TSE Server listening on http://localhost:" << port_ << "/\n"
+        std::cout << "\n  TSE Server listening on http://" << bind_address_
+                  << ":" << port_ << "/\n"
                   << "  Press Ctrl+C to stop.\n\n";
 
         long long req_count = 0;
+        size_t active_children = 0;
+        constexpr size_t max_children = 64;
 
         while (!g_shutdown) {
+            while (waitpid(-1, nullptr, WNOHANG) > 0) {
+                if (active_children > 0) active_children--;
+            }
+
+            struct pollfd listener {sock, POLLIN, 0};
+            const int ready = poll(&listener, 1, 250);
+            if (ready == 0) continue;
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                std::cerr << "Failed while waiting for a connection\n";
+                close(sock);
+                return false;
+            }
+
             struct sockaddr_in client_addr{};
             socklen_t client_len = sizeof(client_addr);
             int client = accept(sock, (struct sockaddr*)&client_addr, &client_len);
             if (client < 0) {
                 if (g_shutdown) break;
                 continue;
+            }
+
+            while (active_children >= max_children && !g_shutdown) {
+                const pid_t finished = waitpid(-1, nullptr, 0);
+                if (finished > 0) {
+                    active_children--;
+                } else if (finished < 0 && errno != EINTR) {
+                    active_children = 0;
+                    break;
+                }
+            }
+            if (g_shutdown) {
+                close(client);
+                break;
             }
 
             // Fork a child to handle the request — simple per-request concurrency.
@@ -135,38 +181,98 @@ public:
                 _exit(0);
             }
 
+            if (pid < 0) {
+                // Resource pressure should degrade to serial handling instead
+                // of silently dropping an accepted request.
+                HandleClient(client);
+            } else {
+                active_children++;
+            }
+
             // Parent: close client fd and continue accepting.
             close(client);
             req_count++;
 
-            // Reap any zombies (belt-and-suspenders alongside SIGCHLD).
-            while (waitpid(-1, nullptr, WNOHANG) > 0) {}
         }
 
         std::cout << "\n  Shutting down gracefully...\n"
                   << "  Requests served: " << req_count << "\n";
 
         close(sock);
+        while (active_children > 0) {
+            const pid_t finished = waitpid(-1, nullptr, 0);
+            if (finished > 0) {
+                active_children--;
+            } else if (finished < 0 && errno != EINTR) {
+                break;
+            }
+        }
+        return true;
     }
 
 private:
     uint16_t port_;
     std::string web_root_;
+    std::string bind_address_;
     std::map<std::string, RouteHandler> routes_;
 
     void HandleClient(int client) {
-        char buf[8192];
-        ssize_t n = recv(client, buf, sizeof(buf) - 1, 0);
-        if (n <= 0) return;
-        buf[n] = '\0';
-
-        HttpRequest req = ParseRequest(buf, n);
         HttpResponse res;
+        std::string request_data;
+        request_data.reserve(4096);
 
-        // Try API routes first (prefix match)
+        struct timeval timeout {1, 0};
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        // Keep each blocking send short so SendAll can observe its absolute
+        // deadline and graceful-shutdown requests promptly.
+        struct timeval send_timeout {1, 0};
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+
+        char buf[4096];
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (request_data.find("\r\n\r\n") == std::string::npos &&
+               request_data.find("\n\n") == std::string::npos) {
+            if (g_shutdown) return;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                res.status = 408;
+                res.body = "Request Timeout";
+                SendAll(client, res.ToString());
+                return;
+            }
+            const ssize_t n = recv(client, buf, sizeof(buf), 0);
+            if (n == 0) break;
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                return;
+            }
+            request_data.append(buf, static_cast<size_t>(n));
+            if (request_data.size() > 16384) {
+                res.status = 414;
+                res.body = "URI Too Long";
+                SendAll(client, res.ToString());
+                return;
+            }
+        }
+
+        HttpRequest req = ParseRequest(request_data.data(), request_data.size());
+        if (req.method.empty() || req.path.empty()) {
+            res.status = 400;
+            res.body = "Bad Request";
+            SendAll(client, res.ToString());
+            return;
+        }
+        if (req.method != "GET") {
+            res.status = 405;
+            res.body = "Method Not Allowed";
+            SendAll(client, res.ToString());
+            return;
+        }
+
+        // API endpoints are exact routes; a lookalike prefix must not dispatch.
         bool handled = false;
         for (const auto& [prefix, handler] : routes_) {
-            if (req.path.find(prefix) == 0) {
+            if (req.path == prefix) {
                 handler(req, res);
                 handled = true;
                 break;
@@ -179,7 +285,33 @@ private:
         }
 
         std::string response = res.ToString();
-        send(client, response.c_str(), response.size(), 0);
+        SendAll(client, response);
+    }
+
+    static bool SendAll(int client, const std::string& response) {
+        constexpr auto send_budget = std::chrono::seconds(15);
+        const auto deadline = std::chrono::steady_clock::now() + send_budget;
+        size_t sent = 0;
+        while (sent < response.size()) {
+            if (g_shutdown || std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+#ifdef MSG_NOSIGNAL
+            const ssize_t n = send(client, response.data() + sent,
+                                   response.size() - sent, MSG_NOSIGNAL);
+#else
+            const ssize_t n = send(client, response.data() + sent,
+                                   response.size() - sent, 0);
+#endif
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                return false;
+            }
+            if (n == 0) return false;
+            sent += static_cast<size_t>(n);
+        }
+        return true;
     }
 
     HttpRequest ParseRequest(const char* raw, size_t len) {
@@ -188,15 +320,19 @@ private:
 
         // Parse first line: GET /path?query HTTP/1.0
         size_t pos = data.find("\r\n");
+        if (pos == std::string::npos) pos = data.find('\n');
         if (pos == std::string::npos) return req;
         std::string first_line = data.substr(0, pos);
 
         size_t sp1 = first_line.find(' ');
         size_t sp2 = first_line.rfind(' ');
-        if (sp1 == std::string::npos || sp2 == std::string::npos) return req;
+        if (sp1 == std::string::npos || sp2 == std::string::npos || sp2 <= sp1 + 1)
+            return req;
+        if (first_line.compare(sp2 + 1, 5, "HTTP/") != 0) return req;
 
         req.method = first_line.substr(0, sp1);
         std::string full_path = first_line.substr(sp1 + 1, sp2 - sp1 - 1);
+        if (full_path.empty() || full_path.front() != '/') return HttpRequest{};
 
         // Split path and query string
         size_t qpos = full_path.find('?');
@@ -234,10 +370,20 @@ private:
         std::string result;
         for (size_t i = 0; i < src.size(); i++) {
             if (src[i] == '%' && i + 2 < src.size()) {
-                int val;
-                sscanf(src.substr(i + 1, 2).c_str(), "%x", &val);
-                result += static_cast<char>(val);
-                i += 2;
+                const auto hex = [](char c) -> int {
+                    if (c >= '0' && c <= '9') return c - '0';
+                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                    return -1;
+                };
+                const int high = hex(src[i + 1]);
+                const int low = hex(src[i + 2]);
+                if (high >= 0 && low >= 0) {
+                    result += static_cast<char>((high << 4) | low);
+                    i += 2;
+                } else {
+                    result += src[i];
+                }
             } else if (src[i] == '+') {
                 result += ' ';
             } else {

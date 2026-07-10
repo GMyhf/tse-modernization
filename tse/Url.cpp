@@ -1,8 +1,17 @@
 /* URL handling
  */
 
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <sys/socket.h>
 #include <netdb.h>
 
@@ -11,6 +20,7 @@
 #include "Http.h"
 #include "Md5.h"
 #include "StrFun.h"
+#include "CommonDef.h"
 
 /* Is X "."?  */
 #define DOTP(x) ((*(x) == '.') && (!*(x + 1)))
@@ -23,6 +33,82 @@ pthread_mutex_t mutexCacheHost = PTHREAD_MUTEX_INITIALIZER;
 extern set<string> setVisitedUrlMD5;
 extern map<unsigned long,unsigned long> mapIpBlock;
 typedef map<string,string>::value_type valTypeCHL;
+extern volatile sig_atomic_t g_crawl_shutdown;
+
+namespace {
+
+struct ResolveState
+{
+	std::mutex mutex;
+	std::condition_variable ready;
+	bool done = false;
+	string address;
+};
+
+constexpr unsigned int kMaxResolverThreads = 16;
+
+std::atomic<unsigned int>& ActiveResolvers()
+{
+	static auto *counter = new std::atomic<unsigned int>(0);
+	return *counter;
+}
+
+string ResolveIpv4(const string& host)
+{
+	auto& activeResolvers = ActiveResolvers();
+	if (activeResolvers.fetch_add(1, std::memory_order_relaxed) >= kMaxResolverThreads) {
+		activeResolvers.fetch_sub(1, std::memory_order_relaxed);
+		return "";
+	}
+
+	auto state = std::make_shared<ResolveState>();
+	try {
+		std::thread([state, host] {
+			struct addrinfo hints = {};
+			hints.ai_family = AF_INET;
+			hints.ai_socktype = SOCK_STREAM;
+			struct addrinfo *addresses = NULL;
+			string result;
+			if (getaddrinfo(host.c_str(), NULL, &hints, &addresses) == 0) {
+				char buffer[INET_ADDRSTRLEN] = {0};
+				for (struct addrinfo *address = addresses;
+					address != NULL; address = address->ai_next) {
+					if (address->ai_family != AF_INET || address->ai_addr == NULL ||
+						address->ai_addrlen < sizeof(struct sockaddr_in)) continue;
+					const struct sockaddr_in *ipv4 =
+						reinterpret_cast<const struct sockaddr_in *>(address->ai_addr);
+					if (inet_ntop(AF_INET, &ipv4->sin_addr, buffer, sizeof(buffer))) {
+						result = buffer;
+						break;
+					}
+				}
+				freeaddrinfo(addresses);
+			}
+
+			{
+				std::lock_guard<std::mutex> lock(state->mutex);
+				state->address = std::move(result);
+				state->done = true;
+			}
+			state->ready.notify_one();
+			ActiveResolvers().fetch_sub(1, std::memory_order_relaxed);
+		}).detach();
+	} catch (...) {
+		activeResolvers.fetch_sub(1, std::memory_order_relaxed);
+		return "";
+	}
+
+	const auto deadline = std::chrono::steady_clock::now() +
+		std::chrono::seconds(DEFAULT_TIMEOUT);
+	std::unique_lock<std::mutex> lock(state->mutex);
+	while (!state->done && !g_crawl_shutdown) {
+		if (std::chrono::steady_clock::now() >= deadline) break;
+		state->ready.wait_for(lock, std::chrono::milliseconds(250));
+	}
+	return state->done ? state->address : "";
+}
+
+} // namespace
 
 struct scheme_data
 {
@@ -81,35 +167,53 @@ void CUrl::ParseScheme (const char *url)
 ************************************************************************/
 bool CUrl::ParseUrlEx(string strUrl)
 {
-	char protocol[10];
-	char host[HOST_LEN];
-	char request[256];
-	int port = -1;
-
-	memset( protocol, 0, sizeof(protocol) );
-	memset( host, 0, sizeof(host) );
-	memset( request, 0, sizeof(request) );
-
 	this->ParseScheme(strUrl.c_str());
 	if( this->m_eScheme != SCHEME_HTTP && this->m_eScheme != SCHEME_HTTPS ){
 		return false;
 	}
+	if (strUrl.size() > URL_LEN) return false;
 
-	ParseUrlEx(strUrl.c_str(),
-			protocol, sizeof(protocol),
-			host, sizeof(host),
-			request, sizeof(request),
-			&port);
+	const string::size_type schemeEnd = strUrl.find("://");
+	if (schemeEnd == string::npos) return false;
+	const string::size_type authorityStart = schemeEnd + 3;
+	const string::size_type authorityEnd = strUrl.find_first_of("/?#", authorityStart);
+	string authority = strUrl.substr(
+		authorityStart, authorityEnd == string::npos ? string::npos : authorityEnd - authorityStart);
+	if (authority.empty() || authority.find('@') != string::npos ||
+		authority.front() == '[') return false;
 
-	m_sUrl  = strUrl;
-	m_sHost = host;
-	m_sPath = request;
-
-	if( m_eScheme == SCHEME_HTTPS && port == DEFAULT_HTTP_PORT ){
-		m_nPort = DEFAULT_HTTPS_PORT;
-	} else if( port > 0 ){
-		m_nPort = port;
+	int port = m_eScheme == SCHEME_HTTPS ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT;
+	const string::size_type portSeparator = authority.rfind(':');
+	if (portSeparator != string::npos) {
+		if (authority.find(':') != portSeparator) return false;
+		const string portText = authority.substr(portSeparator + 1);
+		if (portText.empty()) return false;
+		int parsedPort = 0;
+		const auto parsed = std::from_chars(
+			portText.data(), portText.data() + portText.size(), parsedPort);
+		if (parsed.ec != std::errc() || parsed.ptr != portText.data() + portText.size() ||
+			parsedPort < 1 || parsedPort > 65535) return false;
+		port = parsedPort;
+		authority.resize(portSeparator);
 	}
+	if (authority.empty() || authority.size() >= HOST_LEN || !IsValidHost(authority.c_str()))
+		return false;
+
+	string path = "/";
+	if (authorityEnd != string::npos && strUrl[authorityEnd] != '#') {
+		path = strUrl[authorityEnd] == '?'
+			? "/" + strUrl.substr(authorityEnd)
+			: strUrl.substr(authorityEnd);
+		const string::size_type fragment = path.find('#');
+		if (fragment != string::npos) path.resize(fragment);
+		if (path.empty()) path = "/";
+	}
+
+	const string::size_type fragment = strUrl.find('#');
+	m_sUrl = fragment == string::npos ? strUrl : strUrl.substr(0, fragment);
+	m_sHost = authority;
+	m_sPath = path;
+	m_nPort = port;
 
 	return true;
 }
@@ -148,16 +252,23 @@ void CUrl::ParseUrlEx(const char *url,
 	//pthread_mutex_lock(&mutexMemory);
 	work = new char[len + 1];
 	//pthread_mutex_unlock(&mutexMemory);
-	memset(work, 0, len+1);
-	strncpy(work, url, len);
+	memcpy(work, url, static_cast<size_t>(len));
+	work[len] = '\0';
+
+	auto copyComponent = [](char* destination, int capacity, const char* source) {
+		if (capacity <= 0) return;
+		const size_t count = std::min(strlen(source), static_cast<size_t>(capacity - 1));
+		memcpy(destination, source, count);
+		destination[count] = '\0';
+	};
 
 	// find protocol if any
 	ptr = strchr(work, ':');
 	if( ptr != NULL ){
 		*(ptr++) = 0;
-		strncpy( protocol, work, lprotocol );
+		copyComponent(protocol, lprotocol, work);
 	} else {
-		strncpy( protocol, "HTTP", lprotocol );
+		copyComponent(protocol, lprotocol, "HTTP");
 		ptr = work;
 	}
 
@@ -170,12 +281,12 @@ void CUrl::ParseUrlEx(const char *url,
 	while( IsValidHostChar(*ptr2) && *ptr2 )
 		ptr2++;
 	*ptr2 = 0;
-	strncpy( host, ptr, lhost );
+	copyComponent(host, lhost, ptr);
 
 	// find the request
 	int offset = ptr2 - work;
 	const char *pStr = url + offset;
-	strncpy( request, pStr, lrequest );
+	copyComponent(request, lrequest, pStr);
 
 	// find the port number, if any
 	ptr = strchr( host, ':' );
@@ -271,90 +382,76 @@ char * CUrl::GetIpByHost(const char *host)
 		return NULL;
 	}
 
-	unsigned long inaddr = 0;
-	char *result = NULL;
-	int len = 0;
+	class CacheHostLock
+	{
+	public:
+		explicit CacheHostLock(pthread_mutex_t *mutex) : m_mutex(mutex)
+		{
+			pthread_mutex_lock(m_mutex);
+		}
 
+		~CacheHostLock()
+		{
+			pthread_mutex_unlock(m_mutex);
+		}
 
-	inaddr = (unsigned long)inet_addr( host );
-	//if ( (int)inaddr != -1){ 
-	if ( inaddr != INADDR_NONE){ // host is just ip
-		len = strlen(host);
-		//pthread_mutex_lock(&mutexMemory);
-		result = new char[len+1];
-		//pthread_mutex_unlock(&mutexMemory);
-		memset(result, 0, len+1);
-		memcpy(result, host, len);
+		CacheHostLock(const CacheHostLock &) = delete;
+		CacheHostLock &operator=(const CacheHostLock &) = delete;
 
+	private:
+		pthread_mutex_t *m_mutex;
+	};
+
+	auto copyIp = [](const char *ip) -> char * {
+		const size_t len = strlen(ip);
+		char *result = new char[len + 1];
+		memcpy(result, ip, len + 1);
 		return result;
+	};
+
+	unsigned long inaddr = (unsigned long)inet_addr( host );
+	//if ( (int)inaddr != -1){
+	if ( inaddr != INADDR_NONE){ // host is just ip
+		return copyIp(host);
 
         } else {
-		//firt find from cache
-		
-		map<string,string>::iterator it  = mapCacheHostLookup.find(host);
+		// First find from cache. Copy the value while holding the lock so no
+		// iterator or c_str() pointer escapes into a concurrent map update.
+		string cachedIp;
+		{
+			CacheHostLock lock(&mutexCacheHost);
+			map<string,string>::const_iterator it = mapCacheHostLookup.find(host);
+			if( it != mapCacheHostLookup.end() ){
+				cachedIp = it->second;
+			}
+		}
 
-		if( it != mapCacheHostLookup.end() ){	// find in host lookup cache
-			const char * strHostIp;
-
-			strHostIp = (*it).second.c_str();
-
-			inaddr = (unsigned long)inet_addr( strHostIp );
-			//if ( (int)inaddr != -1){ 
-			if ( inaddr != INADDR_NONE ){ 
-				len = strlen(strHostIp);
-				//pthread_mutex_lock(&mutexMemory);
-				result = new char[len+1];
-				//pthread_mutex_unlock(&mutexMemory);
-				memset( result, 0, len+1 );
-				memcpy( result, strHostIp, len );
-
+		if( !cachedIp.empty() ){	// find in host lookup cache
+			inaddr = (unsigned long)inet_addr( cachedIp.c_str() );
+			//if ( (int)inaddr != -1){
+			if ( inaddr != INADDR_NONE ){
 				//cout << ":)" ;
-				
-				return result;
+				return copyIp(cachedIp.c_str());
         		}
 		}
 	}
 
-	// if still not find, then try by DNS server
-	struct hostent *hp;	/* Host entity */
-	hp = gethostbyname(host); // deprecated but kept for legacy compat
-	if(hp == NULL) { 
-		//cout << "gethostbyname() error in GetIpByHost: " << host << endl;
-		return NULL;
-	}
+	// Resolve outside crawler workers so SIGTERM and the network deadline can
+	// stop waiting even when the platform resolver itself is not cancellable.
+	const string resolvedIp = ResolveIpv4(host);
+	if (resolvedIp.empty()) return NULL;
 
 	// cache host lookup
-        struct  in_addr in;
-
-	bcopy(*(hp->h_addr_list), (caddr_t)&in, hp->h_length);
-		
-	char    abuf[INET_ADDRSTRLEN];
-        if( inet_ntop(AF_INET, (void *)&in,abuf, sizeof(abuf)) == NULL ){
-		cout << "inet_ntop() return error in GetIpByHost" << endl;
-		return NULL;
-
-	} else {
-
-		pthread_mutex_lock(&mutexCacheHost);
+	{
+		CacheHostLock lock(&mutexCacheHost);
 		//if( mapCacheHostLookup.count(host) == 0){
 		if( mapCacheHostLookup.find(host) == mapCacheHostLookup.end() ){
-		
 			//cout << endl << host << " and " << abuf << endl;
-			mapCacheHostLookup.insert( valTypeCHL ( host, abuf));
+				mapCacheHostLookup.insert(valTypeCHL(host, resolvedIp));
 		}
-		pthread_mutex_unlock(&mutexCacheHost);
-
 	}
 
-	// return result
-	len = strlen(abuf);
-	//pthread_mutex_lock(&mutexMemory);
-	result = new char[len + 1];
-	//pthread_mutex_unlock(&mutexMemory);
-	memset( result, 0, len+1 );
-	memcpy( result, abuf, len );
-
-	return result;
+	return copyIp(resolvedIp.c_str());
 }
 
 /**********************************************************************************
@@ -394,14 +491,13 @@ bool CUrl::IsValidHost(const char *host)
 		return false;
 	}
 
-	if( strlen(host) < 6 ){ // in case host like "www", "pku", etc.
+	if( *host == '\0' ){
 		return false;
 	}
 
-	char ch;
-	for(unsigned int i=0; i<strlen(host); i++){
-		ch = *(host++);
-		if( !IsValidHostChar(ch) ){
+	const size_t length = strlen(host);
+	for(size_t i = 0; i < length; i++){
+		if( !IsValidHostChar(host[i]) ){
 			return false;
 		}
 	}

@@ -23,21 +23,22 @@ int main(int argc, char* argv[])
 
 		int cnt = 0;
 		while (getline(ifsImgInfo, strLine)) {
-			string::size_type idx;
-
 			cnt++;
 			if (cnt%2 == 1){
-				strDocNum = strLine.substr(0,strLine.size());
+				strDocNum = strLine;
 				continue;
 			}
 			if (strLine.empty() || strLine[0]=='#' || strLine[0]=='\n'){
 				continue;
 			}
 
-			while ( (idx = strLine.find(SEPARATOR)) != string::npos ) {
-				string tmp1 = strLine.substr(0,idx);
-				cout << tmp1 << "\t" << strDocNum << endl;
-				strLine = strLine.substr(idx + SEPARATOR.size());
+			string::size_type begin = 0;
+			string::size_type idx;
+			while ( (idx = strLine.find(SEPARATOR, begin)) != string::npos ) {
+				cout.write(strLine.data() + begin,
+					static_cast<streamsize>(idx - begin));
+				cout << '\t' << strDocNum << '\n';
+				begin = idx + SEPARATOR.size();
 			}
 
 			//if (cnt==100) break;

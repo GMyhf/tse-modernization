@@ -19,7 +19,7 @@ COPY . .
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_EXE_LINKER_FLAGS="-static" \
     -DCMAKE_FIND_LIBRARY_SUFFIXES=".a" \
- && cmake --build build -j$(nproc)
+ && cmake --build build --target tse-serve -j$(nproc)
 
 # ── Stage 2: runtime ────────────────────────────────────────────────
 FROM alpine:3.21
@@ -34,5 +34,6 @@ EXPOSE 8888
 ENV TSE_DATA=/data
 ENV TSE_WEB=/web
 ENV TSE_PORT=8888
+ENV TSE_BIND=0.0.0.0
 
-CMD ["sh", "-c", "exec tse-serve --data ${TSE_DATA} --web ${TSE_WEB} --port ${TSE_PORT}"]
+CMD ["sh", "-c", "exec tse-serve --bind \"${TSE_BIND}\" --data \"${TSE_DATA}\" --web \"${TSE_WEB}\" --port \"${TSE_PORT}\""]

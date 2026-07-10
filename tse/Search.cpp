@@ -94,7 +94,10 @@ int CSearch::FindKey(const char* key)
 {
 	FILE *fpfile;
 	int flag=2,fpos,c,count=0;
-	char fbuffer[URL_LEN],buffer[URL_LEN],url[URL_LEN];
+	char fbuffer[URL_LEN + 1],buffer[URL_LEN + 1],url[URL_LEN + 1];
+	if (key == NULL) return -1;
+	const size_t keyLength = strlen(key);
+	if (keyLength == 0 || keyLength > URL_LEN) return -1;
 
 	fpfile = fopen(DATA_FILE_NAME.c_str(),"r");
 	if(fpfile == NULL){
@@ -117,11 +120,12 @@ int CSearch::FindKey(const char* key)
 		if(b!=c) continue;
 
 		fpos = ftell(fpfile);
-		memset(fbuffer, 0, URL_LEN);
+		memset(fbuffer, 0, sizeof(fbuffer));
 
 		size_t result;
-        result = fread(fbuffer,1,strlen(key)-1,fpfile);
-		if( result!=strlen(key)-1 && memcmp(key+1,fbuffer,strlen(key)-1) !=0 ){
+		const size_t wanted = keyLength - 1;
+		result = fread(fbuffer, 1, wanted, fpfile);
+		if( result != wanted || memcmp(key + 1, fbuffer, wanted) != 0 ){
 			fseek(fpfile,fpos,SEEK_SET);
 			continue;
 		}
@@ -129,7 +133,7 @@ int CSearch::FindKey(const char* key)
 		if(flag==1) continue;		// <,in <>
 
 		fseek(fpfile,-25,SEEK_CUR);
-		memset(buffer, 0, URL_LEN);
+		memset(buffer, 0, sizeof(buffer));
 		result = fread(buffer,1,50,fpfile);
         if (result != 50) continue;
 		fseek(fpfile,-25,SEEK_CUR);
@@ -154,25 +158,25 @@ int CSearch::FindKey(const char* key)
 
 			int i=0;
 			int charVal;
-			char* charPos;
 
-			memset(url, 0, URL_LEN);
-			while( (charVal = fgetc(fpfile)) ){
-				if(charVal==93) break;
-
-				url[i]=charVal;
-				i++;
+			memset(url, 0, sizeof(url));
+			for (;;) {
+				charVal = fgetc(fpfile);
+				if (charVal == EOF || charVal == 0 || charVal == 93) break;
+				if (i < static_cast<int>(URL_LEN)) url[i++] = static_cast<char>(charVal);
 			}
 			url[i]=0;
 			printf("###[%s] contains the key.\n",url);
 			printf("......");
 
-			i=0;
-			while(buffer[i]==0) i++;
-
-			charPos = buffer+i;
-			charPos[49] = '\0';
-			printf("%s",charPos);
+			size_t previewStart = 0;
+			while (previewStart < result && buffer[previewStart] == 0) {
+				++previewStart;
+			}
+			const size_t previewLength = std::min<size_t>(
+				49, result - previewStart);
+			printf("%.*s", static_cast<int>(previewLength),
+				buffer + previewStart);
 			printf("......\n");
 
 			count++;
@@ -235,7 +239,7 @@ int CSearch::FindKey(const char* key)
  */
 int CSearch::FindUrl(const char *url, char **content)
 {
-	FILE *fpfile,*fpindex;
+	FILE *fpfile = NULL, *fpindex = NULL;
 	char *buffer,file[URL_LEN+1];
 	int offsett, offset2;
 
@@ -245,10 +249,12 @@ int CSearch::FindUrl(const char *url, char **content)
 	}
 
 	fpindex = fopen(INDEX_FILE_NAME.c_str(),"r");
-	if(fpindex == NULL) return -1;
+	if(fpindex == NULL) {
+		if (fpfile) fclose(fpfile);
+		return -1;
+	}
 
-	while(!feof(fpindex)){
-		fscanf(fpindex, "%d %s", &offsett, file);
+	while(fscanf(fpindex, "%d %2048s", &offsett, file) == 2){
 
 		//cout << "offset: " << offsett << endl;
 		//cout << "url: " << file << endl;
@@ -269,7 +275,11 @@ int CSearch::FindUrl(const char *url, char **content)
 		}
 
 		fseek( fpfile, offsett, 0 );
-		fscanf( fpindex, "%d", &offset2 );
+		if (fscanf(fpindex, "%d", &offset2) != 1 || offset2 <= offsett) {
+			fclose(fpfile);
+			fclose(fpindex);
+			return -1;
+		}
 		offset2 = offset2 - offsett;
 
 		buffer = ( char* )malloc( offset2+1 );
@@ -281,7 +291,12 @@ int CSearch::FindUrl(const char *url, char **content)
 		memset(buffer,0,offset2+1);
         size_t result;
 		result = fread(buffer, 1, offset2, fpfile);
-        if (result != static_cast<size_t>(offset2)) continue;
+	        if (result != static_cast<size_t>(offset2)) {
+			free(buffer);
+			fclose(fpfile);
+			fclose(fpindex);
+			return -1;
+		}
 
 		if (content == NULL)
 		{

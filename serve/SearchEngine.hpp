@@ -11,15 +11,17 @@
 #include <sstream>
 #include <string>
 #include <vector>
-#include <map>
 #include <unordered_map>
 #include <unordered_set>
-#include <set>
 #include <algorithm>
-#include <cstring>
+#include <cctype>
 #include <cmath>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <limits>
+#include <memory>
+#include <queue>
 
 namespace tse {
 
@@ -41,7 +43,12 @@ struct SearchResult {
     std::string url;
     std::string title;
     std::string snippet;
-    long size;
+    long size = 0;
+};
+
+struct Posting {
+    int doc_id;
+    int term_frequency;
 };
 
 // ============================================================
@@ -80,6 +87,7 @@ inline size_t Utf8CharCount(const std::string& value) {
 class Dictionary {
 public:
     bool Load(const std::string& path) {
+        words_.clear();
         std::ifstream ifs(path);
         if (!ifs) return false;
         std::string line;
@@ -183,10 +191,20 @@ public:
     bool Load(const std::string& data_dir) {
         data_dir_ = data_dir;
 
-        if (!LoadDocIndex(data_dir + "/Doc.idx")) {
+        doc_infos_.clear();
+        doc_info_index_.clear();
+        inverted_index_.clear();
+        urls_by_doc_id_.clear();
+        doc_ids_by_url_.clear();
+        raw_files_.clear();
+        has_complete_url_index_ = false;
+
+        const bool docs_loaded = LoadDocIndex(data_dir + "/Doc.idx");
+        if (!docs_loaded) {
             std::cerr << "Warning: Could not load Doc.idx\n";
         }
-        if (!LoadInvertedIndex(data_dir + "/sun.iidx")) {
+        const bool index_loaded = LoadInvertedIndex(data_dir + "/sun.iidx");
+        if (!index_loaded) {
             std::cerr << "Warning: Could not load sun.iidx\n";
         }
         if (!dict_.Load(data_dir + "/words_utf8.dict")) {
@@ -197,10 +215,11 @@ public:
 
         // Auto-discover raw data files
         FindRawFiles();
+        LoadUrlIndex(data_dir + "/DocId2Url.idx");
 
         std::cout << "Loaded " << doc_infos_.size() << " documents, "
                   << inverted_index_.size() << " terms\n";
-        return true;
+        return docs_loaded && index_loaded;
     }
 
     struct QueryResult {
@@ -248,21 +267,46 @@ public:
             }
         }
 
-        std::set<int> candidates;
-        bool has_required = false;
+        std::vector<const std::vector<Posting>*> required_postings;
         for (const auto& term : required_terms) {
             auto it = inverted_index_.find(term);
             if (it == inverted_index_.end()) continue;
+            required_postings.push_back(&it->second);
+        }
 
-            std::set<int> docs(it->second.begin(), it->second.end());
-            if (!has_required) {
-                candidates = std::move(docs);
-                has_required = true;
-            } else {
-                std::set<int> intersection;
-                std::set_intersection(candidates.begin(), candidates.end(),
-                                      docs.begin(), docs.end(),
-                                      std::inserter(intersection, intersection.begin()));
+        std::sort(required_postings.begin(), required_postings.end(),
+                  [](const auto* a, const auto* b) { return a->size() < b->size(); });
+
+        std::vector<int> candidates;
+        const bool has_required = !required_postings.empty();
+        if (has_required) {
+            candidates.reserve(required_postings.front()->size());
+            for (const auto& posting : *required_postings.front()) {
+                candidates.push_back(posting.doc_id);
+            }
+
+            for (size_t list_index = 1;
+                 list_index < required_postings.size() && !candidates.empty();
+                 list_index++) {
+                const auto& postings = *required_postings[list_index];
+                std::vector<int> intersection;
+                intersection.reserve(std::min(candidates.size(), postings.size()));
+
+                size_t candidate_index = 0;
+                size_t posting_index = 0;
+                while (candidate_index < candidates.size() && posting_index < postings.size()) {
+                    const int candidate = candidates[candidate_index];
+                    const int posted_doc = postings[posting_index].doc_id;
+                    if (candidate < posted_doc) {
+                        candidate_index++;
+                    } else if (posted_doc < candidate) {
+                        posting_index++;
+                    } else {
+                        intersection.push_back(candidate);
+                        candidate_index++;
+                        posting_index++;
+                    }
+                }
                 candidates = std::move(intersection);
             }
         }
@@ -271,7 +315,14 @@ public:
         //   IDF = log(1 + N / (1 + df))   (smoothed inverse document frequency)
         //   Score(d) = sum_{term in query} IDF(term) * hit(d, term)
         const double N = static_cast<double>(doc_infos_.size());
-        std::map<int, double> scores;
+        std::unordered_set<int> candidate_set;
+        if (has_required) {
+            candidate_set.reserve(candidates.size());
+            candidate_set.insert(candidates.begin(), candidates.end());
+        }
+
+        std::unordered_map<int, double> scores;
+        if (has_required) scores.reserve(candidates.size());
         for (const auto& term : qr.terms) {
             auto it = inverted_index_.find(term);
             if (it == inverted_index_.end()) continue;
@@ -279,9 +330,9 @@ public:
             double df = static_cast<double>(it->second.size());
             double idf = std::log(1.0 + N / (1.0 + df));
 
-            for (int doc_id : it->second) {
-                if (has_required && candidates.count(doc_id) == 0) continue;
-                scores[doc_id] += idf;
+            for (const auto& posting : it->second) {
+                if (has_required && candidate_set.count(posting.doc_id) == 0) continue;
+                scores[posting.doc_id] += idf * posting.term_frequency;
             }
         }
 
@@ -293,24 +344,44 @@ public:
                       return a.first < b.first;
                   });
 
-        std::vector<SearchResult> visible_results;
+        page = std::max(page, 1);
+        per_page = std::clamp(per_page, 1, 100);
+        const size_t start = static_cast<size_t>(page - 1) *
+                             static_cast<size_t>(per_page);
+
         std::unordered_set<std::string> seen_urls;
-        for (const auto& item : ranked) {
-            SearchResult result = GetResult(item.first, qr.terms);
-            if (has_required && !ResultShowsQueryHit(result, required_terms)) continue;
-            // Deduplicate: keep only the highest-scoring result per URL
-            if (!result.url.empty() && seen_urls.count(result.url)) continue;
-            seen_urls.insert(result.url);
-            visible_results.push_back(std::move(result));
-        }
+        if (has_complete_url_index_) {
+            std::vector<int> page_doc_ids;
+            page_doc_ids.reserve(static_cast<size_t>(per_page));
+            seen_urls.reserve(ranked.size());
 
-        qr.total = static_cast<int>(visible_results.size());
+            for (const auto& item : ranked) {
+                auto url_it = urls_by_doc_id_.find(item.first);
+                if (url_it == urls_by_doc_id_.end() || url_it->second.empty()) continue;
+                if (!seen_urls.insert(url_it->second).second) continue;
+                const size_t position = static_cast<size_t>(qr.total++);
+                if (position >= start && page_doc_ids.size() < static_cast<size_t>(per_page)) {
+                    page_doc_ids.push_back(item.first);
+                }
+            }
 
-        int start = (page - 1) * per_page;
-        int end = std::min(start + per_page, static_cast<int>(visible_results.size()));
-
-        for (int i = start; i < end; i++) {
-            qr.results.push_back(std::move(visible_results[i]));
+            qr.results.reserve(page_doc_ids.size());
+            for (int doc_id : page_doc_ids) {
+                qr.results.push_back(GetResult(doc_id, qr.terms));
+            }
+        } else {
+            // Legacy indexes without DocId2Url.idx require materializing each
+            // result to preserve URL deduplication and stale-index filtering.
+            qr.results.reserve(static_cast<size_t>(per_page));
+            for (const auto& item : ranked) {
+                SearchResult result = GetResult(item.first, qr.terms);
+                if (has_required && !ResultShowsQueryHit(result, required_terms)) continue;
+                if (!result.url.empty() && !seen_urls.insert(result.url).second) continue;
+                const size_t position = static_cast<size_t>(qr.total++);
+                if (position >= start && qr.results.size() < static_cast<size_t>(per_page)) {
+                    qr.results.push_back(std::move(result));
+                }
+            }
         }
 
         auto t2 = std::chrono::steady_clock::now();
@@ -352,66 +423,52 @@ public:
      * Get page snapshot with keyword highlighting
      */
     std::string GetSnapshot(const std::string& url, const std::string& query) {
-        for (const auto& di : doc_infos_) {
-            std::string record = ReadRecord(di);
-            if (record.empty()) continue;
-            std::string record_url = GetHeaderLine(record, "url: ");
-            if (record_url != url) continue;
+        const DocInfo* info = nullptr;
+        std::string record;
 
-            std::string html = ExtractHttpBody(record);
-            std::string clean = HtmlToPlainText(html);
-
-            // Segment query and highlight terms
-            std::vector<std::string> terms;
-            if (segmenter_)
-                terms = segmenter_->Segment(query);
-            else
-                terms.push_back(query);
-
-            // Build highlighted HTML
-            std::string result;
-            result.reserve(clean.size() * 2);
-            // Escape HTML entities in clean text
-            for (size_t i = 0; i < clean.size(); ) {
-                // Check if any query term starts here (case-insensitive)
-                bool matched = false;
-                for (const auto& term : terms) {
-                    if (term.size() < 2) continue;
-                    if (clean.size() - i < term.size()) continue;
-                    bool same = true;
-                    for (size_t j = 0; j < term.size(); j++) {
-                        if (std::tolower((unsigned char)clean[i+j]) !=
-                            std::tolower((unsigned char)term[j])) {
-                            same = false; break;
-                        }
-                    }
-                    if (same) {
-                        // Check character boundary
-                        result += "<mark>";
-                        result += EscapeHtml(clean.substr(i, term.size()));
-                        result += "</mark>";
-                        i += term.size();
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) {
-                    char c = clean[i];
-                    switch (c) {
-                        case '&': result += "&amp;"; break;
-                        case '<': result += "&lt;"; break;
-                        case '>': result += "&gt;"; break;
-                        case '"': result += "&quot;"; break;
-                        default: result += c;
-                    }
-                    i++;
+        auto url_it = doc_ids_by_url_.find(url);
+        if (url_it != doc_ids_by_url_.end()) {
+            for (const DocInfo* candidate : RankSnapshotDocs(url_it->second, query)) {
+                record = ReadRecord(*candidate);
+                if (!record.empty()) {
+                    info = candidate;
+                    break;
                 }
             }
-
-            return RenderSnapshotPage(url, result, false);
+        } else if (has_complete_url_index_) {
+            return RenderSnapshotPage(url, "该页面在本地原始数据文件中不可用。", true);
         }
 
-        return RenderSnapshotPage(url, "该页面在本地原始数据文件中不可用。", true);
+        // Preserve compatibility with legacy indexes that do not have
+        // DocId2Url.idx, or with partial URL maps.
+        if (!info && !has_complete_url_index_) {
+            for (const auto& candidate : doc_infos_) {
+                record = ReadRecord(candidate);
+                if (!record.empty() && GetHeaderLine(record, "url: ") == url) {
+                    info = &candidate;
+                    break;
+                }
+            }
+        }
+
+        if (!info) {
+            return RenderSnapshotPage(url, "该页面在本地原始数据文件中不可用。", true);
+        }
+        if (record.empty()) record = ReadRecord(*info);
+        if (record.empty()) {
+            return RenderSnapshotPage(url, "该页面在本地原始数据文件中不可用。", true);
+        }
+
+        std::string clean = HtmlToPlainText(ExtractHttpBody(record));
+        std::vector<std::string> terms = segmenter_
+            ? segmenter_->Segment(query)
+            : std::vector<std::string>{query};
+        std::sort(terms.begin(), terms.end(),
+                  [](const auto& a, const auto& b) {
+                      return a.size() != b.size() ? a.size() > b.size() : a < b;
+                  });
+        terms.erase(std::unique(terms.begin(), terms.end()), terms.end());
+        return RenderSnapshotPage(url, HighlightTerms(clean, terms), false);
     }
 
     // Convert HTML to clean plain text (strip tags, scripts, styles)
@@ -492,6 +549,106 @@ public:
         return escaped;
     }
 
+    static std::string HighlightTerms(const std::string& text,
+                                      const std::vector<std::string>& terms) {
+        struct MatchNode {
+            std::unordered_map<unsigned char, size_t> next;
+            size_t failure = 0;
+            uint32_t longest_match = 0;
+        };
+
+        auto FoldByte = [](unsigned char byte) {
+            return byte < 0x80
+                ? static_cast<unsigned char>(std::tolower(byte))
+                : byte;
+        };
+
+        // Build the automaton from reversed terms. Scanning the body backwards
+        // then yields the longest match starting at every body position in one
+        // pass, which keeps work independent of the number of query terms.
+        std::vector<MatchNode> nodes(1);
+        for (const auto& term : terms) {
+            if (term.size() < 2 || term.size() > std::numeric_limits<uint32_t>::max())
+                continue;
+            size_t node = 0;
+            for (auto it = term.rbegin(); it != term.rend(); ++it) {
+                const unsigned char byte = FoldByte(static_cast<unsigned char>(*it));
+                auto edge = nodes[node].next.find(byte);
+                if (edge == nodes[node].next.end()) {
+                    const size_t child = nodes.size();
+                    nodes[node].next.emplace(byte, child);
+                    nodes.emplace_back();
+                    node = child;
+                } else {
+                    node = edge->second;
+                }
+            }
+            nodes[node].longest_match = std::max(
+                nodes[node].longest_match, static_cast<uint32_t>(term.size()));
+        }
+
+        if (nodes.size() == 1 || text.empty()) return EscapeHtml(text);
+
+        std::queue<size_t> pending;
+        for (const auto& [byte, child] : nodes[0].next) {
+            (void)byte;
+            pending.push(child);
+        }
+        while (!pending.empty()) {
+            const size_t parent = pending.front();
+            pending.pop();
+            for (const auto& [byte, child] : nodes[parent].next) {
+                size_t fallback = nodes[parent].failure;
+                while (fallback != 0 && nodes[fallback].next.count(byte) == 0) {
+                    fallback = nodes[fallback].failure;
+                }
+                auto edge = nodes[fallback].next.find(byte);
+                if (edge != nodes[fallback].next.end()) {
+                    nodes[child].failure = edge->second;
+                }
+                nodes[child].longest_match = std::max(
+                    nodes[child].longest_match,
+                    nodes[nodes[child].failure].longest_match);
+                pending.push(child);
+            }
+        }
+
+        std::vector<uint32_t> matches(text.size(), 0);
+        size_t state = 0;
+        for (size_t i = text.size(); i-- > 0;) {
+            const unsigned char byte = FoldByte(static_cast<unsigned char>(text[i]));
+            while (state != 0 && nodes[state].next.count(byte) == 0) {
+                state = nodes[state].failure;
+            }
+            auto edge = nodes[state].next.find(byte);
+            state = edge == nodes[state].next.end() ? 0 : edge->second;
+            matches[i] = nodes[state].longest_match;
+        }
+
+        std::string result;
+        result.reserve(text.size() + text.size() / 8);
+        size_t plain_start = 0;
+        for (size_t i = 0; i < text.size();) {
+            const size_t match_length = matches[i];
+            if (match_length == 0 || match_length > text.size() - i) {
+                ++i;
+                continue;
+            }
+            if (plain_start < i) {
+                result += EscapeHtml(text.substr(plain_start, i - plain_start));
+            }
+            result += "<mark>";
+            result += EscapeHtml(text.substr(i, match_length));
+            result += "</mark>";
+            i += match_length;
+            plain_start = i;
+        }
+        if (plain_start < text.size()) {
+            result += EscapeHtml(text.substr(plain_start));
+        }
+        return result;
+    }
+
     static std::string RenderSnapshotPage(const std::string& url,
                                           const std::string& body,
                                           bool is_empty) {
@@ -517,7 +674,7 @@ public:
                ".url{margin:14px 0 24px;padding:12px;border:1px solid var(--border);"
                "border-radius:8px;background:var(--soft);color:var(--muted);font-size:13px;"
                "word-break:break-all}"
-               ".content{font-size:15px;white-space:pre-wrap}"
+               ".content{font-size:15px;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}"
                ".empty{color:var(--muted)}"
                "mark{padding:0 2px;border-radius:3px;background:var(--highlight);color:inherit}"
                "@media(max-width:640px){.wrap{width:calc(100% - 20px);margin:10px auto;padding:18px}"
@@ -533,10 +690,14 @@ public:
 private:
     std::string data_dir_;
     std::vector<DocInfo> doc_infos_;
-    std::unordered_map<std::string, std::vector<int>> inverted_index_;
+    std::unordered_map<int, size_t> doc_info_index_;
+    std::unordered_map<std::string, std::vector<Posting>> inverted_index_;
+    std::unordered_map<int, std::string> urls_by_doc_id_;
+    std::unordered_map<std::string, std::vector<int>> doc_ids_by_url_;
     Dictionary dict_;
     std::unique_ptr<Segmenter> segmenter_;
     std::vector<std::string> raw_files_;
+    bool has_complete_url_index_ = false;
 
     bool LoadDocIndex(const std::string& path) {
         std::ifstream ifs(path);
@@ -569,7 +730,13 @@ private:
             }
 
             if (di.doc_id >= 0 && !di.checksum.empty()) {
-                doc_infos_.push_back(di);
+                auto existing = doc_info_index_.find(di.doc_id);
+                if (existing == doc_info_index_.end()) {
+                    doc_info_index_[di.doc_id] = doc_infos_.size();
+                    doc_infos_.push_back(std::move(di));
+                } else {
+                    doc_infos_[existing->second] = std::move(di);
+                }
             }
         }
         return !doc_infos_.empty();
@@ -587,19 +754,65 @@ private:
             std::string term = line.substr(0, tab);
             std::string posting_str = line.substr(tab + 1);
 
-            std::vector<int> postings;
+            std::vector<int> doc_ids;
             std::istringstream pss(posting_str);
             int doc_id;
             while (pss >> doc_id) {
-                postings.push_back(doc_id);
+                if (doc_id >= 0) doc_ids.push_back(doc_id);
             }
 
-            // Remove very short terms (noise) - same heuristic as original
-            if (term.size() >= 2) {
-                inverted_index_[term] = std::move(postings);
+            if (term.size() < 2 || doc_ids.empty()) continue;
+
+            // The index pipeline sorts doc ids lexicographically and repeats a
+            // doc id for every term occurrence. Normalize once at load time so
+            // query intersections are numeric while preserving term frequency.
+            std::sort(doc_ids.begin(), doc_ids.end());
+            std::vector<Posting> postings;
+            postings.reserve(doc_ids.size());
+            for (int id : doc_ids) {
+                if (!postings.empty() && postings.back().doc_id == id) {
+                    postings.back().term_frequency++;
+                } else {
+                    postings.push_back({id, 1});
+                }
             }
+            inverted_index_[term] = std::move(postings);
         }
         return !inverted_index_.empty();
+    }
+
+    bool LoadUrlIndex(const std::string& path) {
+        std::ifstream ifs(path);
+        if (!ifs) return false;
+
+        std::string line;
+        while (std::getline(ifs, line)) {
+            const size_t tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+
+            int doc_id;
+            try {
+                doc_id = std::stoi(line.substr(0, tab));
+            } catch (...) {
+                continue;
+            }
+
+            std::string url = line.substr(tab + 1);
+            if (!url.empty() && url.back() == '\r') url.pop_back();
+            if (url.empty() || doc_info_index_.count(doc_id) == 0) continue;
+
+            urls_by_doc_id_[doc_id] = url;
+            doc_ids_by_url_[url].push_back(doc_id);
+        }
+
+        has_complete_url_index_ = !doc_infos_.empty();
+        for (const auto& info : doc_infos_) {
+            if (urls_by_doc_id_.count(info.doc_id) == 0) {
+                has_complete_url_index_ = false;
+                break;
+            }
+        }
+        return !urls_by_doc_id_.empty();
     }
 
     void FindRawFiles() {
@@ -620,15 +833,72 @@ private:
         std::sort(raw_files_.begin(), raw_files_.end());
     }
 
-    std::vector<int> Intersect(const std::vector<int>& a, const std::vector<int>& b) {
-        if (b.empty()) return {};
-        std::vector<int> result;
-        size_t i = 0, j = 0;
-        while (i < a.size() && j < b.size()) {
-            if (a[i] < b[j]) i++;
-            else if (b[j] < a[i]) j++;
-            else { result.push_back(a[i]); i++; j++; }
+    const DocInfo* FindDocInfo(int doc_id) const {
+        auto it = doc_info_index_.find(doc_id);
+        if (it == doc_info_index_.end()) return nullptr;
+        return &doc_infos_[it->second];
+    }
+
+    static const Posting* FindPosting(const std::vector<Posting>& postings, int doc_id) {
+        auto it = std::lower_bound(
+            postings.begin(), postings.end(), doc_id,
+            [](const Posting& posting, int id) { return posting.doc_id < id; });
+        return it != postings.end() && it->doc_id == doc_id ? &*it : nullptr;
+    }
+
+    std::vector<const DocInfo*> RankSnapshotDocs(const std::vector<int>& doc_ids,
+                                                 const std::string& query) {
+        struct RankedDoc {
+            const DocInfo* info;
+            bool eligible;
+            double score;
+        };
+
+        std::vector<std::string> terms = segmenter_
+            ? segmenter_->Segment(query)
+            : std::vector<std::string>{query};
+        std::unordered_set<std::string> seen;
+        terms.erase(std::remove_if(terms.begin(), terms.end(), [&](const std::string& term) {
+            return term.empty() || !seen.insert(term).second;
+        }), terms.end());
+
+        const double document_count = static_cast<double>(doc_infos_.size());
+        std::vector<RankedDoc> ranked;
+        ranked.reserve(doc_ids.size());
+
+        for (int doc_id : doc_ids) {
+            const DocInfo* info = FindDocInfo(doc_id);
+            if (!info) continue;
+
+            bool eligible = true;
+            double score = 0.0;
+            for (const auto& term : terms) {
+                auto index_it = inverted_index_.find(term);
+                if (index_it == inverted_index_.end()) continue;
+
+                const Posting* posting = FindPosting(index_it->second, doc_id);
+                if (!IsAsciiTerm(term) && Utf8CharCount(term) >= 2 && !posting) {
+                    eligible = false;
+                    break;
+                }
+                if (posting) {
+                    const double df = static_cast<double>(index_it->second.size());
+                    score += std::log(1.0 + document_count / (1.0 + df)) *
+                             posting->term_frequency;
+                }
+            }
+            ranked.push_back({info, eligible, score});
         }
+
+        std::sort(ranked.begin(), ranked.end(), [](const RankedDoc& a, const RankedDoc& b) {
+            if (a.eligible != b.eligible) return a.eligible > b.eligible;
+            if (a.score != b.score) return a.score > b.score;
+            return a.info->doc_id < b.info->doc_id;
+        });
+
+        std::vector<const DocInfo*> result;
+        result.reserve(ranked.size());
+        for (const auto& candidate : ranked) result.push_back(candidate.info);
         return result;
     }
 
@@ -710,14 +980,7 @@ private:
     SearchResult GetResult(int doc_id, const std::vector<std::string>& terms) {
         SearchResult sr;
 
-        // Look up source file and offset in Doc.idx.
-        const DocInfo* info = nullptr;
-        for (const auto& di : doc_infos_) {
-            if (di.doc_id == doc_id) {
-                info = &di;
-                break;
-            }
-        }
+        const DocInfo* info = FindDocInfo(doc_id);
 
         if (info && info->offset >= 0) {
             std::string record = ReadRecord(*info);
@@ -733,8 +996,14 @@ private:
         }
 
         if (sr.url.empty()) {
-            sr.url = "（文档 " + std::to_string(doc_id) + "）";
-            sr.title = "（未知）";
+            auto url_it = urls_by_doc_id_.find(doc_id);
+            if (url_it != urls_by_doc_id_.end()) {
+                sr.url = url_it->second;
+                sr.title = "（内容不可用）";
+            } else {
+                sr.url = "（文档 " + std::to_string(doc_id) + "）";
+                sr.title = "（未知）";
+            }
             sr.snippet = "";
         }
 

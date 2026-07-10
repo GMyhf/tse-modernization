@@ -3,7 +3,7 @@
 
 #include <string>
 
-const unsigned int URL_LEN	= 256;
+const unsigned int URL_LEN	= 2048;
 const unsigned int HOST_LEN	= 256;
 
 using namespace std;
@@ -81,4 +81,3 @@ private:
 extern pthread_mutex_t mutexMemory;
 
 #endif /* _URL_H_030728_ */
-

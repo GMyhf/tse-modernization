@@ -120,14 +120,24 @@ svg {
   white-space: nowrap;
 }
 
+.query-pill {
+  display: block;
+  min-width: 0;
+  max-width: min(420px, 45vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 main {
   display: grid;
   gap: 22px;
   margin-top: 26px;
+  min-width: 0;
 }
 
 .search-panel,
 .results-panel {
+  min-width: 0;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -141,7 +151,9 @@ main {
 }
 
 .search-copy {
+  min-width: 0;
   max-width: 760px;
+  overflow-wrap: anywhere;
 }
 
 .eyebrow,
@@ -150,7 +162,7 @@ main {
   color: var(--accent);
   font-size: 12px;
   font-weight: 750;
-  letter-spacing: .08em;
+  letter-spacing: 0;
   text-transform: uppercase;
 }
 
@@ -180,6 +192,8 @@ h1 {
   align-items: center;
   gap: 10px;
   min-height: 58px;
+  min-width: 0;
+  max-width: 100%;
   padding: 7px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
@@ -255,6 +269,11 @@ h1 {
 .stats {
   color: var(--muted);
   font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.results-header > div {
+  min-width: 0;
 }
 
 .hidden {
@@ -342,12 +361,15 @@ h1 {
 }
 
 .result-title {
+  min-width: 0;
   font-size: 21px;
   line-height: 1.25;
   font-weight: 720;
+  overflow-wrap: anywhere;
 }
 
-.result-title a {
+.result-title a,
+.result-title-text {
   color: var(--primary-strong);
   text-decoration: none;
 }
@@ -363,9 +385,11 @@ h1 {
 }
 
 .result-snippet {
+  min-width: 0;
   max-width: 820px;
   color: #313a49;
   font-size: 14px;
+  overflow-wrap: anywhere;
 }
 
 .result-snippet mark {
@@ -528,7 +552,8 @@ h1 {
 
 @media (max-width: 720px) {
   .shell {
-    width: min(100% - 24px, 1120px);
+    width: calc(100% - 24px);
+    max-width: 1120px;
     padding-top: 16px;
   }
 
@@ -541,6 +566,10 @@ h1 {
 
   .system-badge {
     white-space: normal;
+  }
+
+  .query-pill {
+    max-width: 100%;
   }
 
   .search-panel,
