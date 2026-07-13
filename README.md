@@ -12,10 +12,11 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 
 # Start the web server
-./build/tse-serve --web web --port 8888
+./build/tse-serve --bind 0.0.0.0 --web web --port 8888
 ```
 
-Open **http://localhost:8888/** in your browser.
+Open **http://localhost:8888/** locally, or **http://SERVER_IP:8888/** from another machine.
+The server defaults to `127.0.0.1`; use `--bind 0.0.0.0` for remote access.
 
 ## How It Works
 
@@ -68,13 +69,13 @@ the crawler's worker threads.
 An embedded HTTP server loads the index and provides a modern web search interface.
 
 ```
-./build/tse-serve --data . --web web --port 8888
+./build/tse-serve --bind 0.0.0.0 --data . --web web --port 8888
 ```
 
 If you build and crawl from `build/`, the generated index files live there:
 
 ```bash
-./build/tse-serve --data build --web web --port 8888
+./build/tse-serve --bind 0.0.0.0 --data build --web web --port 8888
 ```
 
 ## Validation
