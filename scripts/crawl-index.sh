@@ -48,7 +48,13 @@ done
 
 [[ -n "$SEEDS" ]] || { echo "--seeds is required" >&2; usage >&2; exit 2; }
 SEEDS=$(CDPATH= cd -- "$(dirname -- "$SEEDS")" && pwd)/$(basename -- "$SEEDS")
-[[ -f "$SEEDS" ]] || { echo "Seed file does not exist: $SEEDS" >&2; exit 1; }
+if [[ ! -f "$SEEDS" ]]; then
+    echo "Seed file does not exist: $SEEDS" >&2
+    if [[ -f "$ROOT_DIR/demo/seeds.txt" ]]; then
+        echo "Example seed file: $ROOT_DIR/demo/seeds.txt" >&2
+    fi
+    exit 1
+fi
 
 CRAWLER="$BUILD_DIR/tse"
 [[ -x "$CRAWLER" ]] || {

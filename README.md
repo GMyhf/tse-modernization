@@ -39,7 +39,7 @@ same directory that will be passed to `tse-serve --data`, refuses to continue
 when no raw files were produced, and then runs the six-stage index pipeline:
 
 ```bash
-scripts/crawl-index.sh --seeds seeds.txt --data build
+scripts/crawl-index.sh --seeds demo/seeds.txt --data build
 ```
 
 The crawler reads one URL per line from the seed file. It may create multiple
