@@ -34,35 +34,38 @@ The crawler downloads web pages, extracts hyperlinks, and saves them in Tianwang
 # Output: Tianwang.raw.<tid>, Link4SE.raw.<tid>, visited.all, ...
 ```
 
+For a complete refresh, use the wrapper below. It runs the crawler in the
+same directory that will be passed to `tse-serve --data`, refuses to continue
+when no raw files were produced, and then runs the six-stage index pipeline:
+
+```bash
+scripts/crawl-index.sh --seeds seeds.txt --data build
+```
+
+The crawler reads one URL per line from the seed file. It may create multiple
+`Tianwang.raw.*` files because crawling is multi-threaded; all of them are
+included by the indexing step. Existing crawler output in the data directory
+is reused by the index builder, so remove it first when a clean crawl is
+required.
+
 ### 2. Indexing — pipeline tools
 
 Build a searchable index from crawled pages:
 
 ```bash
-# Step 1: Create document index
-./build/tse-docindex
-# Output: Doc.idx, Url.idx, DocId2Url.idx
+# Build the binaries first, if needed.
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
 
-# Step 2: Sort and deduplicate URLs
-sort Url.idx | uniq > Url.idx.sort_uniq
-
-# Step 3: Segment documents (Chinese word segmentation)
-./build/tse-docsegment Tianwang.raw.*
-# Output: Tianwang.raw.*.seg
-
-# Step 4: Create forward index (term → docID)
-LANG=en ./build/tse-fidx Tianwang.raw.*.seg > moon.fidx
-
-# Step 5: Sort forward index
-sort moon.fidx > moon.fidx.sort
-
-# Step 6: Create inverted index (term → docID list)
-./build/tse-iidx moon.fidx.sort > sun.iidx
+# Run all six stages in the directory served by tse-serve.
+scripts/build-index.sh --data build
 ```
 
 `tse-docindex` scans `Tianwang.raw.*` in the current directory when no files are
 passed explicitly. The indexing tools support the multiple raw files produced by
-the crawler's worker threads.
+the crawler's worker threads. `scripts/build-index.sh` also copies the UTF-8
+dictionary into the data directory when it is absent and validates the required
+outputs (`Doc.idx`, `DocId2Url.idx`, `sun.iidx`, and the dictionary).
 
 ### 3. Serving — `./build/tse-serve`
 
@@ -77,6 +80,24 @@ If you build and crawl from `build/`, the generated index files live there:
 ```bash
 ./build/tse-serve --bind 0.0.0.0 --data build --web web --port 8888
 ```
+
+After rebuilding an existing index, restart the running server so it reloads
+the files. Stop the old process first, then start it again with the same data
+directory:
+
+```bash
+pkill -f 'build/tse-serve' || true
+./build/tse-serve --bind 0.0.0.0 --data build --web web --port 8888
+```
+
+Verify readiness before searching:
+
+```bash
+curl -i 'http://127.0.0.1:8888/api/search?q=test&p=1'
+```
+
+An HTTP `503` response with `INDEX_NOT_READY` means the service was started
+before the index was built, or it is reading a different `--data` directory.
 
 ## Validation
 
@@ -125,7 +146,10 @@ TSE/
 │   ├── index.html          # Search interface
 │   ├── style.css           # Modern styling
 │   └── app.js              # Client-side search
-└── scripts/                # Smoke checks and project utilities
+└── scripts/                # Index build, smoke checks, and project utilities
+    ├── crawl-index.sh      # Crawl seed URLs and rebuild the index
+    ├── build-index.sh      # Rebuild all index stages in a data directory
+    └── smoke.sh            # Build and test smoke checks
 ```
 
 The historical CGI-era UI is kept under `index/public_html/` for reference only.

@@ -112,4 +112,4 @@ demo/
     └── Tianwang.raw.*                 # Crawled raw data
 ```
 
-To reproduce: `cd demo/pages && python3 -m http.server 9999`, then in another terminal `cd demo && ../build/tse -c seeds.txt` followed by the indexing pipeline, finally `./build/tse-serve --data demo/Data --web web --port 8888`.
+To reproduce: `cd demo/pages && python3 -m http.server 9999`, then run `scripts/crawl-index.sh --seeds demo/seeds.txt --data demo/Data`, and finally restart `./build/tse-serve --data demo/Data --web web --port 8888`. The index must be built before starting or restarting the search server.

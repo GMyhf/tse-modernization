@@ -95,8 +95,8 @@ int main(int argc, char* argv[]) {
     if (!engine_ready) {
         std::cerr << "WARNING: Failed to load index data. Server will start, "
                   << "but search may not work until you build an index.\n"
-                  << "Run: ./build/tse -c seeds.txt\n"
-                  << "Then: follow the indexing pipeline in README.md\n\n";
+                  << "Run: scripts/build-index.sh --data " << data_dir << "\n"
+                  << "Then restart this server so it reloads the new index.\n\n";
     }
 
     // Create HTTP server
